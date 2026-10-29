@@ -2,7 +2,7 @@
 
 use hypercore::{
     Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage,
-    replication::UpdateOptions,
+    replication::{Replicator, UpdateOptions},
 };
 use hypercore_handshake::{
     Cipher, CipherTrait,
@@ -430,4 +430,59 @@ async fn replicate_many_blocks() {
 
     writer_rep.abort();
     reader_rep.abort();
+}
+
+/// Polls both replicators, in one task, until `reader_has_caught_up` holds after a round, so
+/// the test decides exactly when replication stops making progress.
+async fn replicate_until(
+    writer_replication: &mut Replicator,
+    reader_replication: &mut Replicator,
+    mut reader_has_caught_up: impl FnMut() -> bool,
+) {
+    let both_until_caught_up = std::future::poll_fn(|cx| {
+        for replication in [&mut *writer_replication, &mut *reader_replication] {
+            if let std::task::Poll::Ready(result) = std::pin::Pin::new(replication).poll(cx) {
+                panic!("replication ended early: {result:?}");
+            }
+        }
+        if reader_has_caught_up() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), both_until_caught_up)
+        .await
+        .expect("timed out waiting for the reader to catch up");
+}
+
+/// The writer appends after the reader has verified the writer's first block but before the
+/// reader's next Synchronize ("I'm at 1") reaches the writer, so the Synchronizes the writer
+/// sends for those appends still say the reader is at 0. The reader only requests an upgrade
+/// once the writer has acked its length, so the writer has to answer the reader's
+/// Synchronize with a fresh one, as JS `onsync` does. It used to answer only the first
+/// Synchronize, and the reader stalled at length 1. (Stalled, it went on to request blocks
+/// past its verified length and failed reading tree nodes it did not have, so a regression
+/// shows up as that error rather than as the timeout.)
+#[tokio::test]
+async fn reader_catches_up_with_appends_made_before_the_writer_saw_its_new_length() {
+    let (writer, reader) = make_writer_reader(&[b"first"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let mut reader_replication = reader.replicate(reader_stream);
+
+    // Stop the moment the reader has verified block 0. Its Synchronize saying so is queued
+    // in the poll that applied the proof, and goes out on its next poll.
+    replicate_until(&mut writer_replication, &mut reader_replication, || {
+        reader.info().length == 1
+    })
+    .await;
+
+    writer.append(b"second").await.unwrap();
+    writer.append(b"third").await.unwrap();
+
+    replicate_until(&mut writer_replication, &mut reader_replication, || {
+        reader.info().length == 3
+    })
+    .await;
 }

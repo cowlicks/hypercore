@@ -523,7 +523,10 @@ impl ChannelState {
         self.state.remote_uploading = msg.uploading;
         self.state.remote_downloading = msg.downloading;
 
-        if first_sync {
+        // Like JS `onsync`'s `signalUpgrade`, also answer when we are ahead: the peer only
+        // requests an upgrade once we have acked its length, and every Synchronize we sent
+        // before this one carried our older view of it.
+        if first_sync || (same_fork && info.length > msg.length) {
             self.outgoing
                 .push_back(vec![Message::Synchronize(Synchronize {
                     fork: info.fork,

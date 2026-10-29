@@ -45,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The `shared-core` feature and its `SharedCore` type. `Hypercore` is now `Clone` and its methods
   take `&self`, so wrapping it in an `Arc<Mutex<_>>` is no longer needed.
 
+### Fixed
+
+* A core that had received blocks by replication could not be reopened from disk
+  (`Compact encoding failed, out of bounds`). Oplog entries decoded their tree upgrade and
+  bitfield update from the tree-nodes flag bit instead of their own, so entries with tree nodes
+  but no upgrade ran off the end. Present since v0.15.0. Stores were written correctly and open
+  without migration.
+* A reader could stall one upgrade behind a writer that appended before it learned the reader's
+  new length. A peer only answered the first `Synchronize` with its own, so the writer never
+  acknowledged the reader's length, and the reader never requested the upgrade. It now also
+  answers whenever it is ahead of the peer, as JS does.
+* Opening an oplog whose last entry is partial, as left by a crash partway through an atomic
+  batch, hung forever. The unfinished batch is now dropped.
+
 
 
 ## [0.16.0] - 2026-02-18
