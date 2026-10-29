@@ -321,6 +321,12 @@ impl ChannelState {
                     length: info.contiguous_length,
                 }));
             }
+            trace!(
+                length = info.length,
+                contiguous_length = info.contiguous_length,
+                remote_length,
+                "send Synchronize (initial sync)"
+            );
             self.outgoing.push_back(msgs);
             self.synced = true;
             cx.waker().wake_by_ref();
@@ -328,12 +334,20 @@ impl ChannelState {
         }
 
         // ── Poll core events ───────────────────────────────────────────────────
+        let mut handled_core_event = false;
         loop {
             match Pin::new(&mut self.core_events).poll_next(cx) {
-                Poll::Ready(Some(event)) => self.on_core_event(event, inner),
+                Poll::Ready(Some(event)) => {
+                    self.on_core_event(event, inner);
+                    handled_core_event = true;
+                }
                 Poll::Ready(None) => break,
                 Poll::Pending => break,
             }
+        }
+        if handled_core_event {
+            // More work to do
+            cx.waker().wake_by_ref();
         }
 
         // ── Drive pending_missing_nodes ────────────────────────────────────────
@@ -488,6 +502,18 @@ impl ChannelState {
         let first_sync = !self.state.shared.remote_synced();
         let same_fork = msg.fork == info.fork;
 
+        // `msg.remote_length` is the peer's view of *our* length. It becomes our `length_acked`,
+        // which gates `maybe_request_upgrade` — so when replication stalls with the peer ahead of
+        // us, this is the line that shows whether the peer's view of us has gone stale.
+        trace!(
+            our_length = info.length,
+            peer_length = msg.length,
+            peer_thinks_our_length_is = msg.remote_length,
+            first_sync,
+            same_fork,
+            "recv Synchronize"
+        );
+
         let shared = &self.state.shared;
         shared.set_remote_fork(msg.fork);
         shared.set_remote_length(msg.length);
@@ -529,6 +555,16 @@ impl ChannelState {
         }
         let remote_length = shared.remote_length();
         if remote_length <= info.length || shared.length_acked() != info.length {
+            if remote_length > info.length {
+                // Peer is longer than us AND hasn't acked our length, so we don't request to
+                // upgrade. If this repeats, we are stalled and need a fresh Synchronize.
+                trace!(
+                    our_length = info.length,
+                    peer_length = remote_length,
+                    length_acked = shared.length_acked(),
+                    "not requesting upgrade: peer is ahead but has not acked our length"
+                );
+            }
             return false;
         }
         // Don't re-send the same request on every poll.
@@ -536,6 +572,11 @@ impl ChannelState {
         if self.last_upgrade_requested == Some(request) {
             return false;
         }
+        trace!(
+            our_length = info.length,
+            peer_length = remote_length,
+            "send Request (upgrade)"
+        );
         self.last_upgrade_requested = Some(request);
         shared.set_upgrade_inflight(true);
         self.outgoing.push_back(vec![Message::Request(Request {
@@ -549,7 +590,7 @@ impl ChannelState {
                 length: remote_length - info.length,
             }),
             manifest: false,
-            priority: 42,
+            priority: 42, // TODO
         })]);
         true
     }
@@ -564,6 +605,12 @@ impl ChannelState {
                 }
             }
             events::Event::Have(evt) => {
+                trace!(
+                    start = evt.start,
+                    length = evt.length,
+                    drop = evt.drop,
+                    "send Range (have)"
+                );
                 self.outgoing.push_back(vec![Message::Range(Range {
                     drop: evt.drop,
                     start: evt.start,
@@ -572,6 +619,13 @@ impl ChannelState {
             }
             events::Event::DataUpgrade(_) => {
                 let info = inner.info();
+                // `remote_length` here is our (possibly stale) view of the peer's length, which
+                // becomes the peer's `length_acked`. A stale value here is what stalls the peer.
+                trace!(
+                    our_length = info.length,
+                    peer_length = self.state.shared.remote_length(),
+                    "send Synchronize (data upgrade)"
+                );
                 self.outgoing
                     .push_back(vec![Message::Synchronize(Synchronize {
                         fork: info.fork,
