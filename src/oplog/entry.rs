@@ -213,12 +213,20 @@ mod tests {
             let encoded = to_encoded_bytes!(&entry);
             assert_eq!(encoded[0], flags);
             let (decoded, rest) = Entry::decode(&encoded)?;
-            assert!(rest.is_empty(), "flags {flags:#04x}: {} bytes left", rest.len());
+            assert!(
+                rest.is_empty(),
+                "flags {flags:#04x}: {} bytes left",
+                rest.len()
+            );
             assert_eq!(decoded.user_data, entry.user_data, "flags {flags:#04x}");
             assert_eq!(decoded.tree_nodes, entry.tree_nodes, "flags {flags:#04x}");
             assert_eq!(
-                decoded.tree_upgrade.map(|u| (u.fork, u.ancestors, u.length, u.signature)),
-                entry.tree_upgrade.map(|u| (u.fork, u.ancestors, u.length, u.signature)),
+                decoded
+                    .tree_upgrade
+                    .map(|u| (u.fork, u.ancestors, u.length, u.signature)),
+                entry
+                    .tree_upgrade
+                    .map(|u| (u.fork, u.ancestors, u.length, u.signature)),
                 "flags {flags:#04x}"
             );
             assert_eq!(decoded.bitfield, entry.bitfield, "flags {flags:#04x}");

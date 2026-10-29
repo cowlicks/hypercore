@@ -1,11 +1,11 @@
+#[cfg(feature = "replication")]
+use std::sync::Weak;
 use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
-#[cfg(feature = "replication")]
-use std::sync::Weak;
 
 use ed25519_dalek::Signature;
 use futures::future::Either;
@@ -596,9 +596,7 @@ impl GetFuture {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    Poll::Ready(Some(
-                        Event::Get(_) | Event::PeerSync(_) | Event::Upgrade(_),
-                    )) => {}
+                    Poll::Ready(Some(Event::Get(_) | Event::PeerSync(_) | Event::Upgrade(_))) => {}
                     Poll::Ready(None) => return Poll::Ready(Ok(None)),
                     Poll::Pending => break,
                 }

@@ -123,7 +123,6 @@ impl UpdateFuture {
         };
         while let Poll::Ready(Some(_)) = Pin::new(&mut *events).poll_next(cx) {}
     }
-
 }
 
 /// Whether some peer might still upgrade us, i.e. whether it is too early to answer `false`.

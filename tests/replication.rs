@@ -431,4 +431,3 @@ async fn replicate_many_blocks() {
     writer_rep.abort();
     reader_rep.abort();
 }
-
