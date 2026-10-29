@@ -438,6 +438,8 @@ impl HypercoreInner {
             #[cfg(feature = "replication")]
             background: self.background.clone(),
             #[cfg(feature = "replication")]
+            peers: self.peers.clone(),
+            #[cfg(feature = "replication")]
             waiting: None,
         }
     }
@@ -521,6 +523,8 @@ impl Future for CreateProofFuture {
                                 #[cfg(feature = "replication")]
                                 background: Arc::new(Mutex::new(None)),
                                 #[cfg(feature = "replication")]
+                                peers: Arc::new(Mutex::new(Vec::new())),
+                                #[cfg(feature = "replication")]
                                 waiting: None,
                             });
                             continue;
@@ -555,14 +559,30 @@ pub(crate) struct GetFuture {
     // Replication: drive the background replicator while waiting for this block.
     #[cfg(feature = "replication")]
     background: BackgroundFuture,
+    /// Channels replicating this core that something else drives, e.g. corestore's
+    /// connection task after [`crate::Hypercore::attach_channel`].
+    #[cfg(feature = "replication")]
+    peers: PeerRegistry,
     #[cfg(feature = "replication")]
     waiting: Option<async_broadcast::Receiver<crate::replication::events::Event>>,
 }
 
 impl GetFuture {
+    /// Whether any peer could still deliver a missing block: a background replicator for
+    /// this future to drive, or a channel replicating this core that something else drives.
+    #[cfg(feature = "replication")]
+    fn replication_attached(&self) -> bool {
+        if self.background.lock().unwrap().is_some() {
+            return true;
+        }
+        let mut peers = self.peers.lock().unwrap();
+        peers.retain(|peer| peer.strong_count() > 0);
+        !peers.is_empty()
+    }
+
     /// Drive the background replicator and wait for a `Have` or `DataUpgrade` event.
-    /// Returns `Poll::Pending` while waiting, `Poll::Ready(Ok(None))` if no replicator
-    /// is attached or replication has finished without delivering the block.
+    /// Returns `Poll::Pending` while waiting, `Poll::Ready(Ok(None))` once no replication
+    /// is left that could deliver the block.
     #[cfg(feature = "replication")]
     fn poll_background_and_wait(
         &mut self,
@@ -603,8 +623,8 @@ impl GetFuture {
             }
         }
 
-        // Background finished without delivering the block.
-        if bg_done {
+        // Background finished without delivering the block, and no channel is left to.
+        if bg_done && !self.replication_attached() {
             return Poll::Ready(Ok(None));
         }
 
@@ -670,15 +690,16 @@ impl Future for GetFuture {
 
                     #[cfg(feature = "replication")]
                     {
-                        // First miss: check whether a background replicator is attached.
+                        // First miss: wait only if some replication could deliver the block.
                         if this.waiting.is_none() {
-                            inner.events.send_on_get(this.index);
-                            if this.background.lock().unwrap().is_none() {
-                                // No replicator — return None immediately (original behaviour).
+                            if !this.replication_attached() {
+                                inner.events.send_on_get(this.index);
                                 return Poll::Ready(Ok(None));
                             }
-                            // Subscribe before emitting Get so we can't miss the Have reply.
+                            // Subscribe before emitting Get so we can't miss the Have reply:
+                            // a channel driven by another task can answer at once.
                             let rx = inner.event_subscribe();
+                            inner.events.send_on_get(this.index);
                             drop(inner);
                             this.waiting = Some(rx);
                         } else {

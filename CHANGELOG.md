@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bitfield update from the tree-nodes flag bit instead of their own, so entries with tree nodes
   but no upgrade ran off the end. Present since v0.15.0. Stores were written correctly and open
   without migration.
+* `Hypercore::get` on a block not yet downloaded returned `Ok(None)` unless a replicator was
+  attached with `attach_replicator`, even while a channel from `attach_channel` (or a spawned
+  `replicate`) was replicating the core. It now waits for the block whenever any replication
+  is attached, and still returns `Ok(None)` straight away when none is.
 * A reader could stall one upgrade behind a writer that appended before it learned the reader's
   new length. A peer only answered the first `Synchronize` with its own, so the writer never
   acknowledged the reader's length, and the reader never requested the upgrade. It now also

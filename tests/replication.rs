@@ -486,3 +486,34 @@ async fn reader_catches_up_with_appends_made_before_the_writer_saw_its_new_lengt
     })
     .await;
 }
+
+/// A replicator that something else drives (corestore's connection task after
+/// `attach_channel`, or the hand-polled ones here) still counts: `get` on a block that has not
+/// been downloaded yet waits for it rather than reporting it missing. It used to wait only for
+/// a replicator attached with `attach_replicator`, so a hyperbee read right after an upgrade
+/// failed with `NoBlockAtSeqError` instead of fetching the block.
+#[tokio::test]
+async fn get_waits_for_a_block_while_an_externally_driven_replicator_is_running() {
+    let (writer, reader) = make_writer_reader(&[b"hello"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let mut reader_replication = reader.replicate(reader_stream);
+
+    // Stop once the upgrade is verified; the block itself is only requested after that.
+    replicate_until(&mut writer_replication, &mut reader_replication, || {
+        reader.info().length == 1
+    })
+    .await;
+    assert!(
+        !reader.has(0),
+        "precondition: block 0 is not downloaded yet"
+    );
+
+    let block = tokio::select! {
+        block = reader.get(0) => block.unwrap(),
+        _ = replicate_until(&mut writer_replication, &mut reader_replication, || false) => {
+            unreachable!("replicate_until(.., || false) only returns by panicking")
+        }
+    };
+    assert_eq!(block, Some(b"hello".to_vec()));
+}
