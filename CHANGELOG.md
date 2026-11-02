@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attached with `attach_replicator`, even while a channel from `attach_channel` (or a spawned
   `replicate`) was replicating the core. It now waits for the block whenever any replication
   is attached, and still returns `Ok(None)` straight away when none is.
+* A reader requested blocks past its own verified length when a peer advertised more than it
+  had verified yet, and replication failed verifying the reply (`Could not read from store
+  tree ... out of bounds`). Such blocks now wait for the upgrade that verifies them.
 * A reader could stall one upgrade behind a writer that appended before it learned the reader's
   new length. A peer only answered the first `Synchronize` with its own, so the writer never
   acknowledged the reader's length, and the reader never requested the upgrade. It now also

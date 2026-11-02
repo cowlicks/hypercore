@@ -517,3 +517,55 @@ async fn get_waits_for_a_block_while_an_externally_driven_replicator_is_running(
     };
     assert_eq!(block, Some(b"hello".to_vec()));
 }
+
+/// Polls one replicator on its own for `duration`, while the other side is not polled, so
+/// it handles everything already sent to it but gets no answers back.
+async fn replicate_alone_for(replication: &mut Replicator, duration: Duration) {
+    if let Ok(result) = tokio::time::timeout(duration, replication).await {
+        panic!("replication ended early: {result:?}");
+    }
+}
+
+/// A peer advertises blocks past the length we have verified, and we are still waiting on the
+/// upgrade that would verify them. Requesting such a block means building a request from tree
+/// nodes we do not have, so it must wait for the upgrade instead (JS bundles an upgrade into
+/// the request). It used to be requested anyway, and replication failed with `Could not read
+/// from store tree ... out of bounds`.
+#[tokio::test]
+async fn blocks_past_our_verified_length_wait_for_the_upgrade() {
+    let (writer, reader) = make_writer_reader(&[b"first"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let mut reader_replication = reader.replicate(reader_stream);
+    replicate_until(&mut writer_replication, &mut reader_replication, || {
+        reader.info().length == 1
+    })
+    .await;
+
+    writer.append(b"second").await.unwrap();
+    writer.append(b"third").await.unwrap();
+    // The writer tells the reader it is at 3 and has blocks 1 and 2, but has not yet heard
+    // that the reader is at 1, so the reader cannot ask for the upgrade.
+    replicate_alone_for(&mut writer_replication, Duration::from_millis(50)).await;
+    replicate_alone_for(&mut reader_replication, Duration::from_millis(50)).await;
+    // So a request for block 1 reaches the writer ahead of the reader's upgrade request, and
+    // its answer arrives before the upgrade that would verify it.
+    let mut wants_block_1 = Box::pin(reader.get(1));
+    tokio::select! {
+        block = &mut wants_block_1 => panic!("block 1 cannot arrive yet: {block:?}"),
+        _ = replicate_alone_for(&mut reader_replication, Duration::from_millis(50)) => {}
+    }
+    assert_eq!(
+        reader.info().length,
+        1,
+        "precondition: the upgrade has not landed"
+    );
+
+    let block = tokio::select! {
+        block = wants_block_1 => block.unwrap(),
+        _ = replicate_until(&mut writer_replication, &mut reader_replication, || false) => {
+            unreachable!("replicate_until(.., || false) only returns by panicking")
+        }
+    };
+    assert_eq!(block, Some(b"second".to_vec()));
+}

@@ -359,6 +359,12 @@ impl ChannelState {
                         && self.state.shared.remote_length() > index
                     {
                         let info = inner.info();
+                        trace!(
+                            index,
+                            our_length = info.length,
+                            peer_length = self.state.shared.remote_length(),
+                            "send Request (block)"
+                        );
                         self.outgoing.push_back(vec![Message::Request(Request {
                             id: index + 1,
                             fork: info.fork,
@@ -371,7 +377,7 @@ impl ChannelState {
                         })]);
                         cx.waker().wake_by_ref();
                     }
-                    if let Some(next) = self.pending_request_indices.pop_front() {
+                    if let Some(next) = self.pop_requestable_index(inner) {
                         self.pending_missing_nodes =
                             Some((next, inner.missing_nodes_from_merkle_tree_index(next * 2)));
                         cx.waker().wake_by_ref();
@@ -380,7 +386,7 @@ impl ChannelState {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
             }
-        } else if let Some(index) = self.pending_request_indices.pop_front() {
+        } else if let Some(index) = self.pop_requestable_index(inner) {
             self.pending_missing_nodes =
                 Some((index, inner.missing_nodes_from_merkle_tree_index(index * 2)));
             cx.waker().wake_by_ref();
@@ -542,6 +548,26 @@ impl ChannelState {
 
         // Wake any `Hypercore::update` waiting on this peer's advertised length.
         inner.send_event(events::PeerSync {});
+    }
+
+    /// The next queued block index we could verify once it arrives, dropping any past our
+    /// verified length. Verifying those needs tree nodes we only get with an upgrade, so
+    /// requesting them alone fails (JS bundles an upgrade into such a request instead). They
+    /// are not lost: once the upgrade lands, sequential download resumes from our old length,
+    /// and a waiting `Hypercore::get` re-emits its `Get` on every `DataUpgrade`.
+    fn pop_requestable_index(&mut self, inner: &HypercoreInner) -> Option<u64> {
+        let our_length = inner.info().length;
+        while let Some(index) = self.pending_request_indices.pop_front() {
+            if index < our_length {
+                return Some(index);
+            }
+            trace!(
+                index,
+                our_length,
+                "not requesting block past our verified length; waiting for the upgrade"
+            );
+        }
+        None
     }
 
     /// Ask this peer to grow our verified length, if it has advertised a longer one and we are
