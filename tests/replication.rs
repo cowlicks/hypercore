@@ -440,9 +440,12 @@ async fn replicate_until(
     mut reader_has_caught_up: impl FnMut() -> bool,
 ) {
     let both_until_caught_up = std::future::poll_fn(|cx| {
-        for replication in [&mut *writer_replication, &mut *reader_replication] {
+        for (side, replication) in [
+            ("writer", &mut *writer_replication),
+            ("reader", &mut *reader_replication),
+        ] {
             if let std::task::Poll::Ready(result) = std::pin::Pin::new(replication).poll(cx) {
-                panic!("replication ended early: {result:?}");
+                panic!("{side}'s replication ended early: {result:?}");
             }
         }
         if reader_has_caught_up() {
@@ -454,6 +457,22 @@ async fn replicate_until(
     tokio::time::timeout(Duration::from_secs(5), both_until_caught_up)
         .await
         .expect("timed out waiting for the reader to catch up");
+}
+
+/// Runs `operation` to completion while polling both replicators, for an operation that
+/// needs replication to make progress, or that must not run while a replicator is paused
+/// partway through a disk read (that read holds its file's lock until it is polled again).
+async fn while_replicating<T>(
+    writer_replication: &mut Replicator,
+    reader_replication: &mut Replicator,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::select! {
+        output = operation => output,
+        _ = replicate_until(writer_replication, reader_replication, || false) => {
+            unreachable!("replicate_until(.., || false) only returns by panicking")
+        }
+    }
 }
 
 /// The writer appends after the reader has verified the writer's first block but before the
@@ -509,12 +528,13 @@ async fn get_waits_for_a_block_while_an_externally_driven_replicator_is_running(
         "precondition: block 0 is not downloaded yet"
     );
 
-    let block = tokio::select! {
-        block = reader.get(0) => block.unwrap(),
-        _ = replicate_until(&mut writer_replication, &mut reader_replication, || false) => {
-            unreachable!("replicate_until(.., || false) only returns by panicking")
-        }
-    };
+    let block = while_replicating(
+        &mut writer_replication,
+        &mut reader_replication,
+        reader.get(0),
+    )
+    .await
+    .unwrap();
     assert_eq!(block, Some(b"hello".to_vec()));
 }
 
@@ -561,11 +581,57 @@ async fn blocks_past_our_verified_length_wait_for_the_upgrade() {
         "precondition: the upgrade has not landed"
     );
 
-    let block = tokio::select! {
-        block = wants_block_1 => block.unwrap(),
-        _ = replicate_until(&mut writer_replication, &mut reader_replication, || false) => {
-            unreachable!("replicate_until(.., || false) only returns by panicking")
-        }
-    };
+    let block = while_replicating(
+        &mut writer_replication,
+        &mut reader_replication,
+        wants_block_1,
+    )
+    .await
+    .unwrap();
     assert_eq!(block, Some(b"second".to_vec()));
+}
+
+/// A reader that is downloading blocks keeps the writer busy building proofs, and an append
+/// then makes the reader ask for an upgrade while a block proof is being built. The writer
+/// must still answer the upgrade request. It used to drop any Request that arrived while a
+/// proof was being built, and a dropped upgrade request was never re-sent: the reader stayed
+/// marked as waiting for an upgrade and stopped following the writer.
+#[tokio::test]
+async fn an_upgrade_request_that_arrives_while_a_block_proof_is_being_built_is_answered() {
+    const INITIAL_BLOCK_COUNT: u64 = 20;
+    const APPEND_COUNT: u64 = 20;
+    let writer_storage_dir = tempfile::tempdir().unwrap();
+    let writer = HypercoreBuilder::new(
+        Storage::new_disk(&writer_storage_dir.path().to_path_buf(), false)
+            .await
+            .unwrap(),
+    )
+    .build()
+    .await
+    .unwrap();
+    for index in 0..INITIAL_BLOCK_COUNT {
+        writer.append(&[index as u8]).await.unwrap();
+    }
+    let reader = make_replica(&writer).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let mut reader_replication = reader.replicate(reader_stream);
+
+    for appended in 1..=APPEND_COUNT {
+        replicate_until(&mut writer_replication, &mut reader_replication, || {
+            reader.info().length == INITIAL_BLOCK_COUNT + appended - 1
+        })
+        .await;
+        while_replicating(
+            &mut writer_replication,
+            &mut reader_replication,
+            writer.append(b"appended"),
+        )
+        .await
+        .unwrap();
+    }
+    replicate_until(&mut writer_replication, &mut reader_replication, || {
+        reader.info().length == INITIAL_BLOCK_COUNT + APPEND_COUNT
+    })
+    .await;
 }

@@ -229,6 +229,12 @@ struct ChannelState {
     outgoing: VecDeque<Vec<Message>>,
     pending_send: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
 
+    // Incoming Requests and Data, each handled one at a time in arrival order. They queue
+    // rather than being dropped while the previous one is in flight: the peer never re-sends
+    // a request, so a dropped upgrade request (or its answer) stalls this channel for good.
+    incoming_requests: VecDeque<Request>,
+    incoming_data: VecDeque<Data>,
+
     // Incoming Request → create_proof
     pending_create_proof: Option<CreateProofFuture>,
     pending_create_proof_id: u64,
@@ -265,6 +271,8 @@ impl ChannelState {
             synced: false,
             outgoing: VecDeque::new(),
             pending_send: None,
+            incoming_requests: VecDeque::new(),
+            incoming_data: VecDeque::new(),
             pending_create_proof: None,
             pending_create_proof_id: 0,
             pending_create_proof_fork: 0,
@@ -393,12 +401,27 @@ impl ChannelState {
         }
 
         // ── Drive pending_create_proof ─────────────────────────────────────────
+        if self.pending_create_proof.is_none()
+            && let Some(request) = self.incoming_requests.pop_front()
+        {
+            self.pending_create_proof_id = request.id;
+            self.pending_create_proof_fork = request.fork;
+            self.pending_create_proof = Some(inner.create_proof(
+                request.block,
+                request.hash,
+                request.seek,
+                request.upgrade,
+            ));
+        }
         if let Some(ref mut fut) = self.pending_create_proof {
             match Pin::new(fut).poll(cx) {
                 Poll::Ready(Ok(maybe_proof)) => {
                     let req_id = self.pending_create_proof_id;
                     let req_fork = self.pending_create_proof_fork;
                     self.pending_create_proof = None;
+                    if !self.incoming_requests.is_empty() {
+                        cx.waker().wake_by_ref();
+                    }
                     if let Some(proof) = maybe_proof {
                         self.outgoing.push_back(vec![Message::Data(Data {
                             request: req_id,
@@ -417,10 +440,25 @@ impl ChannelState {
         }
 
         // ── Drive pending_verify_apply ─────────────────────────────────────────
+        if self.pending_verify_apply.is_none()
+            && let Some(data) = self.incoming_data.pop_front()
+        {
+            let info = inner.info();
+            self.pending_data_meta = Some(DataMeta {
+                has_upgrade: data.upgrade.is_some(),
+                pre_length: info.length,
+                remote_length: self.state.shared.remote_length(),
+                block_index: data.block.as_ref().map(|b| b.index),
+            });
+            self.pending_verify_apply = Some(inner.verify_and_apply_proof(data.into_proof()));
+        }
         if let Some(ref mut fut) = self.pending_verify_apply {
             match Pin::new(fut).poll(cx) {
                 Poll::Ready(Ok(_applied)) => {
                     self.pending_verify_apply = None;
+                    if !self.incoming_data.is_empty() {
+                        cx.waker().wake_by_ref();
+                    }
                     if let Some(meta) = self.pending_data_meta.take() {
                         if meta.has_upgrade {
                             self.state.shared.set_upgrade_inflight(false);
@@ -475,26 +513,25 @@ impl ChannelState {
     fn on_message(&mut self, message: Message, inner: &HypercoreInner) {
         match message {
             Message::Synchronize(msg) => self.on_synchronize(&msg, inner),
-            Message::Request(msg) => {
-                if self.pending_create_proof.is_none() {
-                    self.pending_create_proof_id = msg.id;
-                    self.pending_create_proof_fork = msg.fork;
-                    self.pending_create_proof =
-                        Some(inner.create_proof(msg.block, msg.hash, msg.seek, msg.upgrade));
+            Message::Request(request) => {
+                if self.pending_create_proof.is_some() {
+                    trace!(
+                        request_id = request.id,
+                        queued_requests = self.incoming_requests.len() + 1,
+                        "recv Request while building a proof; queued"
+                    );
                 }
+                self.incoming_requests.push_back(request);
             }
-            Message::Data(msg) => {
-                if self.pending_verify_apply.is_none() {
-                    let info = inner.info();
-                    self.pending_data_meta = Some(DataMeta {
-                        has_upgrade: msg.upgrade.is_some(),
-                        pre_length: info.length,
-                        remote_length: self.state.shared.remote_length(),
-                        block_index: msg.block.as_ref().map(|b| b.index),
-                    });
-                    self.pending_verify_apply =
-                        Some(inner.verify_and_apply_proof(msg.into_proof()));
+            Message::Data(data) => {
+                if self.pending_verify_apply.is_some() {
+                    trace!(
+                        request_id = data.request,
+                        queued_data = self.incoming_data.len() + 1,
+                        "recv Data while applying a proof; queued"
+                    );
                 }
+                self.incoming_data.push_back(data);
             }
             Message::Range(Range { start, length, .. }) => {
                 self.state.remote_bitfield.set_range(start, length, true);
