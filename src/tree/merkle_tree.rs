@@ -992,14 +992,12 @@ impl MerkleTree {
                 }
             }
         }
-        let instructions_or_result = self.seek_trusted_tree(root, bytes, nodes)?;
-        match instructions_or_result {
-            Either::Left(new_instructions) => {
-                instructions.extend(new_instructions);
-                Ok(Either::Left(instructions))
-            }
-            Either::Right(index) => Ok(Either::Right(index)),
+        // Until the offset (and the root) are known, `bytes` is not yet relative to `root`, so
+        // seeking now could finish from in-memory nodes with the wrong answer.
+        if !instructions.is_empty() {
+            return Ok(Either::Left(instructions));
         }
+        self.seek_trusted_tree(root, bytes, nodes)
     }
 
     fn block_and_seek_proof(
