@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers whenever it is ahead of the peer, as JS does.
 * Opening an oplog whose last entry is partial, as left by a crash partway through an atomic
   batch, hung forever. The unfinished batch is now dropped.
+* On disk storage, tree nodes were unreadable while a flush was writing them: the flush
+  removed them from memory before the write landed, so a `get` or proof running alongside an
+  `append` could fail with `Could not read from store tree ... out of bounds`. They now stay
+  readable from memory until their write completes.
 * A seek proof could point at the wrong block when some of the tree nodes it needed were in
   memory and others were still to be read from storage.
 

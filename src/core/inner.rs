@@ -260,13 +260,21 @@ impl HypercoreInnerInner {
     ) -> BoxFuture<Result<(), HypercoreError>> {
         let mut infos = vec![];
         infos.extend(self.bitfield.flush());
-        infos.extend(self.tree.flush());
+        let tree_flush = self.tree.flush();
+        infos.extend(tree_flush.infos);
         match self.oplog.flush(&self.header, clear_traces) {
             Ok(opinfo) => infos.extend(opinfo),
             Err(e) => return Box::pin(async { Err(e) }),
         }
 
-        self.storage.flush_infos(infos)
+        let write = self.storage.flush_infos(infos);
+        Box::pin(async move {
+            write.await?;
+            tree_flush
+                .written
+                .store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        })
     }
 }
 
