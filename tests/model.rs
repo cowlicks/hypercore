@@ -53,7 +53,7 @@ proptest! {
 }
 
 async fn assert_implementation_matches_model(ops: Vec<Op>) -> bool {
-    use hypercore::{HypercoreBuilder, Storage};
+    use hypercore::{GetOptions, HypercoreBuilder, Storage};
 
     let storage = Storage::new_memory()
         .await
@@ -75,8 +75,9 @@ async fn assert_implementation_matches_model(ops: Vec<Op>) -> bool {
                 model.push(Some(data));
             }
             Op::Get { index } => {
+                // Cleared or past-the-end blocks would be waited for by a plain `get`.
                 let data = hypercore
-                    .get(index)
+                    .get_with_options(index, GetOptions::without_waiting())
                     .await
                     .expect("Get should be successful");
                 if index >= hypercore.info().length {

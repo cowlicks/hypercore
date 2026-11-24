@@ -1,4 +1,4 @@
-use hypercore::{HypercoreBuilder, HypercoreError, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, HypercoreError, Storage};
 use tempfile::Builder;
 
 /// Example about using an in-memory hypercore.
@@ -58,9 +58,23 @@ async fn main() {
         .await
         .unwrap();
 
-    // The two values return None, but the last one returns correctly
-    assert!(hypercore.get(3).await.unwrap().is_none());
-    assert!(hypercore.get(4).await.unwrap().is_none());
+    // The two cleared values return None (a plain `get` would wait for a peer to supply
+    // them), but the last one returns correctly
+    let local_only = GetOptions::without_waiting;
+    assert!(
+        hypercore
+            .get_with_options(3, local_only())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hypercore
+            .get_with_options(4, local_only())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         hypercore.get(5).await.unwrap().unwrap(),
         b"third value to keep"

@@ -45,7 +45,8 @@ impl From<&BitfieldUpdate> for Have {
     }
 }
 
-/// Emitted when a peer's advertised sync state changes, or when a peer is added.
+/// Emitted when a peer's advertised sync state changes, when a peer is added, or when a
+/// replicator is attached with [`crate::Hypercore::attach_replicator`].
 ///
 /// Deliberately payload-free: this is only a wake-up signal. The event channel drops messages
 /// under load, so nothing may depend on receiving any particular one. Authoritative peer state
@@ -133,6 +134,7 @@ impl Events {
 mod test {
     use super::*;
     use crate::replication::CoreMethodsError;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn test_events() -> Result<(), CoreMethodsError> {
@@ -179,7 +181,16 @@ mod test {
                 }
             }
         });
-        assert_eq!(core.get(1).await?, None);
+        let waiting_get = core
+            .get_with_options(
+                1,
+                crate::GetOptions::with_timeout(Duration::from_millis(50)),
+            )
+            .await;
+        assert!(
+            matches!(waiting_get, Err(HypercoreError::Timeout { .. })),
+            "{waiting_get:?}"
+        );
         let (res, rx) = handle.await.unwrap();
         assert!(matches!(
             res[0],

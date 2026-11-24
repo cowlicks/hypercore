@@ -1,7 +1,7 @@
 #![cfg(feature = "replication")]
 
 use hypercore::{
-    Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage,
+    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage,
     replication::{Replicator, UpdateOptions},
 };
 use hypercore_handshake::{
@@ -333,11 +333,77 @@ async fn replicate_data_after_connect() {
     reader_rep.abort();
 }
 
-/// Without an attached replicator, `get()` returns `None` immediately for a missing block.
+/// Without replication, `wait: false` returns `None` immediately for a missing block.
 #[tokio::test]
-async fn get_returns_none_without_replicator() {
+async fn get_without_waiting_returns_none_without_replicator() {
     let (_, reader) = make_writer_reader(&[b"hello"]).await;
-    assert_eq!(reader.get(0).await.unwrap(), None);
+    let block = reader
+        .get_with_options(0, GetOptions::without_waiting())
+        .await
+        .unwrap();
+    assert_eq!(block, None);
+}
+
+/// A `get` started before any replication exists waits for it, like Javascript, instead of
+/// answering `None`. This is the race a reader hits between spawning `replicate` and its
+/// first `get`. Here the replicator is attached after the `get` is already waiting.
+#[tokio::test]
+async fn get_waits_for_a_replicator_attached_later() {
+    let (writer, reader) = make_writer_reader(&[b"hello"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+
+    // The get runs on its own task so only its own waker can wake it: polled alongside the
+    // attach (e.g. in `tokio::join!`), the attach's wake-up would re-poll it and hide a
+    // missing wake-up.
+    let reader_for_get = reader.clone();
+    let waiting_get = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), reader_for_get.get(0)).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    reader.attach_replicator(reader.replicate(reader_stream));
+    let block = waiting_get.await.unwrap().expect("timed out").unwrap();
+    assert_eq!(block, Some(b"hello".to_vec()));
+    writer_rep.abort();
+}
+
+/// Same race, with the reader's replication spawned (driven elsewhere) after the `get`
+/// started: the new peer registering (`PeerSync`) is what has to wake the `get` so it
+/// re-emits `Get` to that peer. The reader is upgraded to the writer's length beforehand, so
+/// no `DataUpgrade` can wake it instead.
+#[tokio::test]
+async fn get_waits_for_replication_spawned_later() {
+    let (writer, reader) = make_writer_reader(&[b"hello"]).await;
+    let upgrade_only = writer
+        .create_proof(
+            None,
+            None,
+            None,
+            Some(hypercore_schema::RequestUpgrade {
+                start: 0,
+                length: 1,
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reader.verify_and_apply_proof(upgrade_only).await.unwrap());
+    assert_eq!(reader.info().length, 1);
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+
+    let reader_for_spawn = reader.clone();
+    let reader_rep = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reader_for_spawn.replicate(reader_stream).await
+    });
+    let block = tokio::time::timeout(Duration::from_secs(5), reader.get(0))
+        .await
+        .expect("timed out")
+        .unwrap();
+    assert_eq!(block, Some(b"hello".to_vec()));
+    writer_rep.abort();
+    reader_rep.abort();
 }
 
 /// `attach_replicator` makes `reader.get()` drive replication itself — no spawn needed for
@@ -404,6 +470,48 @@ async fn attach_replicator_get_by_index() {
         .expect("timed out")
         .unwrap();
     assert_eq!(block, Some(vec![4u8]));
+    writer_rep.abort();
+}
+
+/// Like Javascript, a `get` past the verified length waits for a peer to upgrade us and
+/// then downloads the block, rather than answering `BeyondLength` straight away.
+#[tokio::test]
+async fn get_with_options_past_length_waits_for_upgrade() {
+    let (writer, reader) = make_writer_reader(&[b"a"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    reader.attach_replicator(reader.replicate(reader_stream));
+
+    let append_later = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        writer.append(b"b").await.unwrap();
+        writer.append(b"c").await.unwrap();
+    };
+    let get_past_length = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.get_with_options(2, GetOptions::default()),
+    );
+    let (outcome, ()) = tokio::join!(get_past_length, append_later);
+    assert_eq!(outcome.expect("timed out").unwrap(), Some(b"c".to_vec()));
+    writer_rep.abort();
+}
+
+/// `GetOptions::timeout` turns an endless wait for a block nobody has into an error.
+#[tokio::test]
+async fn get_with_options_times_out() {
+    let (writer, reader) = make_writer_reader(&[b"a"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    reader.attach_replicator(reader.replicate(reader_stream));
+
+    let options = GetOptions::with_timeout(Duration::from_millis(200));
+    let result = tokio::time::timeout(Duration::from_secs(5), reader.get_with_options(5, options))
+        .await
+        .expect("GetOptions::timeout did not fire");
+    assert!(
+        matches!(result, Err(HypercoreError::Timeout { .. })),
+        "{result:?}"
+    );
     writer_rep.abort();
 }
 

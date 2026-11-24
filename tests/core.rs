@@ -2,7 +2,7 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{HypercoreBuilder, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, Storage};
 use tempfile::Builder;
 
 #[tokio::test]
@@ -71,5 +71,78 @@ async fn hypercore_make_read_only() -> Result<()> {
     let hypercore = open_hypercore(&dir.path().to_string_lossy()).await?;
     assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
     assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
+    Ok(())
+}
+
+/// `wait: false` reads only local data: a cleared block and one past the end are `None`
+/// straight away, where a plain `get` would wait for a peer to supply them.
+#[tokio::test]
+async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
+    let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    hypercore.append(b"a").await?;
+    hypercore.append(b"b").await?;
+    hypercore.clear(1, 2).await?;
+
+    let local_only = GetOptions::without_waiting;
+    assert_eq!(
+        hypercore.get_with_options(0, local_only()).await?,
+        Some(b"a".to_vec())
+    );
+    assert_eq!(hypercore.get_with_options(1, local_only()).await?, None);
+    assert_eq!(hypercore.get_with_options(2, local_only()).await?, None);
+    Ok(())
+}
+
+/// Like Javascript, a plain `get` of a missing block waits even with no peer at all, so
+/// `GetOptions::timeout` is what bounds it.
+// Waiting needs the `replication` feature's events.
+#[cfg(feature = "replication")]
+#[tokio::test]
+async fn get_of_missing_block_waits_until_timeout() -> Result<()> {
+    use hypercore::HypercoreError;
+    use std::time::Duration;
+
+    let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    hypercore.append(b"a").await?;
+    hypercore.append(b"b").await?;
+    hypercore.clear(1, 2).await?;
+
+    for index in [1, 2] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            hypercore.get_with_options(index, GetOptions::with_timeout(Duration::from_millis(50))),
+        )
+        .await
+        .expect("GetOptions::timeout did not fire");
+        assert!(
+            matches!(result, Err(HypercoreError::Timeout { .. })),
+            "index {index}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A writer's `get` past its length resolves once the writer appends that block.
+// Waiting needs the `replication` feature's events.
+#[cfg(feature = "replication")]
+#[tokio::test]
+async fn get_past_length_resolves_on_local_append() -> Result<()> {
+    use std::time::Duration;
+
+    let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    let append_later = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hypercore.append(b"a").await.unwrap();
+        hypercore.append(b"b").await.unwrap();
+    };
+    let get_past_length = tokio::time::timeout(Duration::from_secs(5), hypercore.get(1));
+    let (block, ()) = tokio::join!(get_past_length, append_later);
+    assert_eq!(block.expect("timed out")?, Some(b"b".to_vec()));
     Ok(())
 }

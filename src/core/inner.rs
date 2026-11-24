@@ -24,7 +24,7 @@ use crate::{
 };
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
-use super::{AppendOutcome, HypercoreOptions, Info};
+use super::{AppendOutcome, GetOptions, HypercoreOptions, Info};
 
 #[derive(Debug)]
 pub(crate) struct HypercoreInnerInner {
@@ -436,19 +436,20 @@ impl HypercoreInner {
         }
     }
 
-    pub(crate) fn get(&self, index: u64) -> GetFuture {
+    pub(crate) fn get(&self, index: u64, options: GetOptions) -> GetFuture {
         GetFuture {
             inner: self.inner.clone(),
             index,
+            options,
             byte_range_fut: None,
             byte_range: None,
             block_read_fut: None,
             #[cfg(feature = "replication")]
             background: self.background.clone(),
             #[cfg(feature = "replication")]
-            peers: self.peers.clone(),
-            #[cfg(feature = "replication")]
             waiting: None,
+            #[cfg(feature = "replication")]
+            timeout_sleep: None,
         }
     }
 
@@ -524,16 +525,17 @@ impl Future for CreateProofFuture {
                             this.get_fut = Some(GetFuture {
                                 inner: this.inner.clone(),
                                 index,
+                                // CreateProofFuture serves local data only; never waits.
+                                options: GetOptions::without_waiting(),
                                 byte_range_fut: None,
                                 byte_range: None,
                                 block_read_fut: None,
-                                // CreateProofFuture serves local data only; no waiting.
                                 #[cfg(feature = "replication")]
                                 background: Arc::new(Mutex::new(None)),
                                 #[cfg(feature = "replication")]
-                                peers: Arc::new(Mutex::new(Vec::new())),
-                                #[cfg(feature = "replication")]
                                 waiting: None,
+                                #[cfg(feature = "replication")]
+                                timeout_sleep: None,
                             });
                             continue;
                         }
@@ -559,6 +561,9 @@ impl Future for CreateProofFuture {
 pub(crate) struct GetFuture {
     inner: Arc<Mutex<HypercoreInnerInner>>,
     index: u64,
+    // Without replication a get never waits, so the options have nothing to configure.
+    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
+    options: GetOptions,
     // Phase 1: resolve byte range
     byte_range_fut: Option<ByteRangeFuture>,
     // Phase 2: read block from storage (only needed if block_store has no cached value)
@@ -567,76 +572,110 @@ pub(crate) struct GetFuture {
     // Replication: drive the background replicator while waiting for this block.
     #[cfg(feature = "replication")]
     background: BackgroundFuture,
-    /// Channels replicating this core that something else drives, e.g. corestore's
-    /// connection task after [`crate::Hypercore::attach_channel`].
-    #[cfg(feature = "replication")]
-    peers: PeerRegistry,
     #[cfg(feature = "replication")]
     waiting: Option<async_broadcast::Receiver<crate::replication::events::Event>>,
+    /// Started on the first miss, from [`GetOptions::timeout`].
+    #[cfg(feature = "replication")]
+    timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl GetFuture {
-    /// Whether any peer could still deliver a missing block: a background replicator for
-    /// this future to drive, or a channel replicating this core that something else drives.
-    #[cfg(feature = "replication")]
-    fn replication_attached(&self) -> bool {
-        if self.background.lock().unwrap().is_some() {
-            return true;
-        }
-        let mut peers = self.peers.lock().unwrap();
-        peers.retain(|peer| peer.strong_count() > 0);
-        !peers.is_empty()
-    }
-
-    /// Drive the background replicator and wait for a `Have` or `DataUpgrade` event.
-    /// Returns `Poll::Pending` while waiting, `Poll::Ready(Ok(None))` once no replication
-    /// is left that could deliver the block.
+    /// Drive the background replicator, if one is attached, and wait for an event that could
+    /// mean the block is now obtainable. Returns `Poll::Pending` in every non-error case:
+    /// on such an event it clears `waiting` and wakes itself, so `poll` re-checks the bitfield
+    /// and, if the block is still missing, re-emits `Get`.
+    ///
+    /// The events that count:
+    /// - `Have` / `DataUpgrade`: data or a longer verified tree arrived (by replication or by
+    ///   a local append).
+    /// - `PeerSync`: a peer registered or synchronized, or a replicator was attached. A `Get`
+    ///   emitted before that peer existed went unheard, so it has to be emitted again.
     #[cfg(feature = "replication")]
     fn poll_background_and_wait(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Box<[u8]>>, HypercoreError>> {
+    ) -> Poll<Result<(), HypercoreError>> {
         use crate::replication::events::Event;
+        use futures::Stream as _;
 
-        // Drive the background replicator.
-        let bg_done = {
-            let mut bg = self.background.lock().unwrap();
-            match bg.as_mut() {
-                None => true,
-                Some(fut) => match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(())) => {
-                        *bg = None;
-                        true
-                    }
+        {
+            let mut background = self.background.lock().unwrap();
+            if let Some(fut) = background.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    // Its connections closed. Keep waiting, like JS: another peer may appear.
+                    Poll::Ready(Ok(())) => *background = None,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => false,
-                },
-            }
-        };
-
-        // Drain events; any Have/DataUpgrade means new data may be available.
-        if let Some(ref mut rx) = self.waiting {
-            use futures::Stream as _;
-            loop {
-                match Pin::new(&mut *rx).poll_next(cx) {
-                    Poll::Ready(Some(Event::Have(_) | Event::DataUpgrade(_))) => {
-                        self.waiting = None;
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Some(Event::Get(_) | Event::PeerSync(_) | Event::Upgrade(_))) => {}
-                    Poll::Ready(None) => return Poll::Ready(Ok(None)),
-                    Poll::Pending => break,
+                    Poll::Pending => {}
                 }
             }
         }
 
-        // Background finished without delivering the block, and no channel is left to.
-        if bg_done && !self.replication_attached() {
+        let rx = self
+            .waiting
+            .as_mut()
+            .expect("poll_background_and_wait is only called while subscribed");
+        loop {
+            match Pin::new(&mut *rx).poll_next(cx) {
+                Poll::Ready(Some(Event::Have(_) | Event::DataUpgrade(_) | Event::PeerSync(_))) => {
+                    self.waiting = None;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Event::Get(_) | Event::Upgrade(_))) => {}
+                // The sender lives in the core we hold an `Arc` of, so this can't happen.
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(HypercoreError::InvalidOperation {
+                        context: "Hypercore event channel closed while a get was waiting"
+                            .to_string(),
+                    }));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    /// The block is not in the local bitfield. Without `wait`, answer `None`; otherwise
+    /// ask replication for it and wait until it arrives or [`GetOptions::timeout`] elapses.
+    ///
+    /// Takes the guard `poll` checked the bitfield under, so a block landing between that
+    /// check and subscribing to events can't be missed.
+    #[cfg(feature = "replication")]
+    fn poll_missing_block(
+        &mut self,
+        cx: &mut Context<'_>,
+        inner: std::sync::MutexGuard<'_, HypercoreInnerInner>,
+    ) -> Poll<Result<Option<Box<[u8]>>, HypercoreError>> {
+        if !self.options.wait {
             return Poll::Ready(Ok(None));
         }
+        if self.waiting.is_none() {
+            // Subscribe before emitting Get so we can't miss the Have reply: a channel
+            // driven by another task can answer at once. For an index past our length the
+            // replicators ask for an upgrade on their own; each `DataUpgrade` lands us back
+            // here to re-emit Get once the block is inside the tree.
+            self.waiting = Some(inner.event_subscribe());
+            inner.events.send_on_get(self.index);
+            if self.timeout_sleep.is_none() {
+                self.timeout_sleep = self
+                    .options
+                    .timeout
+                    .map(|timeout| Box::pin(tokio::time::sleep(timeout)));
+            }
+        }
+        drop(inner);
 
-        Poll::Pending
+        if let Some(sleep) = self.timeout_sleep.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(HypercoreError::Timeout {
+                context: format!("Hypercore::get timed out waiting for block {}", self.index),
+            }));
+        }
+
+        match self.poll_background_and_wait(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -690,33 +729,17 @@ impl Future for GetFuture {
             }
 
             // Initial: check bitfield; if block is missing, wait for replication.
-            {
-                let inner = this.inner.lock().unwrap();
-                if !inner.bitfield.get(this.index) {
-                    #[cfg(not(feature = "replication"))]
-                    return Poll::Ready(Ok(None));
+            let inner_arc = this.inner.clone();
+            let inner = inner_arc.lock().unwrap();
+            if !inner.bitfield.get(this.index) {
+                // Without replication nothing can wake a waiting get, so never wait.
+                #[cfg(not(feature = "replication"))]
+                return Poll::Ready(Ok(None));
 
-                    #[cfg(feature = "replication")]
-                    {
-                        // First miss: wait only if some replication could deliver the block.
-                        if this.waiting.is_none() {
-                            if !this.replication_attached() {
-                                inner.events.send_on_get(this.index);
-                                return Poll::Ready(Ok(None));
-                            }
-                            // Subscribe before emitting Get so we can't miss the Have reply:
-                            // a channel driven by another task can answer at once.
-                            let rx = inner.event_subscribe();
-                            inner.events.send_on_get(this.index);
-                            drop(inner);
-                            this.waiting = Some(rx);
-                        } else {
-                            drop(inner);
-                        }
-                        return this.poll_background_and_wait(cx);
-                    }
-                }
+                #[cfg(feature = "replication")]
+                return this.poll_missing_block(cx, inner);
             }
+            drop(inner);
             this.byte_range_fut = Some(ByteRangeFuture {
                 inner: this.inner.clone(),
                 index: this.index,

@@ -963,17 +963,17 @@ impl Hypercore {
         self.replicator().with_connection(stream)
     }
 
-    /// Attach a replicator to this core so that [`Hypercore::get`] automatically
-    /// drives replication while waiting for missing blocks.
+    /// Attach a replicator to this core so that [`Hypercore::get`] and
+    /// [`Hypercore::update`] drive it while they wait, instead of it being spawned.
     ///
-    /// Once attached, a `get` for a block that is not yet locally available will
-    /// block (without spinning) until replication delivers it, rather than
-    /// returning `None` immediately.
+    /// A `get` already waiting when this is called picks the replicator up.
     ///
     /// Only one replicator can be attached at a time; calling this again replaces
     /// the previous one.
     pub fn attach_replicator(&self, replicator: Replicator) {
         *self.inner.background.lock().unwrap() = Some(Box::pin(replicator));
+        // Wake gets already waiting with nothing to drive, so they start driving this one.
+        self.inner.send_event(events::PeerSync {});
     }
 
     /// Drive this core's replication over a [`Channel`] already opened on a

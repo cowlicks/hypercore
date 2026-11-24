@@ -4,6 +4,7 @@ use std::sync::Once;
 
 use anyhow::Result;
 use common::{create_hypercore, create_hypercore_hash, open_hypercore};
+use hypercore::GetOptions;
 use js::{cleanup, install, js_run_step, prepare_test_set};
 
 const TEST_SET_JS_FIRST: &str = "jsfirst";
@@ -120,11 +121,17 @@ async fn step_5_clear_some(work_dir: &str) -> Result<()> {
     assert_eq!(info.length, 11);
     assert_eq!(info.byte_length, 12319);
     assert_eq!(info.contiguous_length, 5);
-    let missing = hypercore.get(5).await?;
+    let missing = hypercore
+        .get_with_options(5, GetOptions::without_waiting())
+        .await?;
     assert_eq!(missing, None);
-    let missing = hypercore.get(7).await?;
+    let missing = hypercore
+        .get_with_options(7, GetOptions::without_waiting())
+        .await?;
     assert_eq!(missing, None);
-    let missing = hypercore.get(8).await?;
+    let missing = hypercore
+        .get_with_options(8, GetOptions::without_waiting())
+        .await?;
     assert_eq!(missing, None);
     let third = hypercore.get(4).await?;
     assert_eq!(third.unwrap(), b"third");

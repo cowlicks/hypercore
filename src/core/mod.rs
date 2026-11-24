@@ -57,6 +57,56 @@ pub struct AppendOutcome {
     pub byte_length: u64,
 }
 
+/// Options for [`Hypercore::get_with_options`], matching Javascript's `core.get(index, opts)`.
+#[derive(Debug, Clone)]
+pub struct GetOptions {
+    /// Wait for a block that is not stored locally, including one past the verified length
+    /// (then we wait for a peer to upgrade us first). This waits even while no peer is
+    /// replicating the core yet, for one to connect, exactly like Javascript.
+    ///
+    /// When `false`, a missing block resolves `Ok(None)` at once and nothing is requested from
+    /// peers.
+    ///
+    /// Without the `replication` feature nothing could deliver a missing block, so a get never
+    /// waits and this is ignored.
+    ///
+    /// Defaults to `true`.
+    pub wait: bool,
+    /// Give up waiting after this long and return [`HypercoreError::Timeout`].
+    ///
+    /// `None` (the default) waits indefinitely: `wait: true` with no timeout on a block no
+    /// peer ever supplies really does block forever, like Javascript's plain `core.get(index)`.
+    pub timeout: Option<std::time::Duration>,
+}
+
+impl Default for GetOptions {
+    fn default() -> Self {
+        Self {
+            wait: true,
+            timeout: None,
+        }
+    }
+}
+
+impl GetOptions {
+    /// Read only what is stored locally: a missing block resolves `Ok(None)` at once.
+    /// Javascript's `core.get(index, { wait: false })`.
+    pub fn without_waiting() -> Self {
+        Self {
+            wait: false,
+            timeout: None,
+        }
+    }
+
+    /// Wait for a missing block, but return [`HypercoreError::Timeout`] after `timeout`.
+    pub fn with_timeout(timeout: std::time::Duration) -> Self {
+        Self {
+            wait: true,
+            timeout: Some(timeout),
+        }
+    }
+}
+
 /// Info about the hypercore
 #[derive(Debug, PartialEq)]
 pub struct Info {
@@ -190,10 +240,38 @@ impl Hypercore {
         self.inner.has(index)
     }
 
-    /// Read value at given index, if any.
+    /// Read the block at `index`, waiting for it if it is not stored locally.
+    ///
+    /// Same as [`Hypercore::get_with_options`] with the default [`GetOptions`]: a missing
+    /// block, including one past the verified length, is waited for indefinitely, even while
+    /// no peer is replicating the core yet. Use [`GetOptions::without_waiting`] to read only
+    /// local data, or [`GetOptions::with_timeout`] to bound the wait.
     #[instrument(err, skip(self))]
     pub async fn get(&self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
-        Ok(self.inner.get(index).await?.map(|b| b.into_vec()))
+        self.get_with_options(index, GetOptions::default()).await
+    }
+
+    /// Read the block at `index` (Javascript's `core.get(index, opts)`).
+    ///
+    /// Resolves `Ok(Some(block))` once the block is stored locally. `Ok(None)` only happens
+    /// with [`GetOptions::wait`] `= false` (or without the `replication` feature), for a block
+    /// that is not stored locally. [`HypercoreError::Timeout`] means [`GetOptions::timeout`]
+    /// elapsed first.
+    ///
+    /// Replication must be driven by someone for a waiting get to finish: a spawned
+    /// [`Replicator`](crate::replication::Replicator) or channel future, or one attached with
+    /// [`Hypercore::attach_replicator`], which this future then drives while it waits.
+    #[instrument(err, skip(self))]
+    pub async fn get_with_options(
+        &self,
+        index: u64,
+        options: GetOptions,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        Ok(self
+            .inner
+            .get(index, options)
+            .await?
+            .map(|block| block.into_vec()))
     }
 
     /// Clear data for entries between start and end (exclusive) indexes.
@@ -800,7 +878,12 @@ pub(crate) mod tests {
         assert_eq!(main_info.byte_length, clone_info.byte_length);
         assert_eq!(main_info.length, clone_info.length);
         assert!(main.get(6).await?.is_some());
-        assert!(clone.get(6).await?.is_none());
+        assert!(
+            clone
+                .get_with_options(6, GetOptions::without_waiting())
+                .await?
+                .is_none()
+        );
 
         // Fetch data for index 6 and verify it is found
         let index = 6;

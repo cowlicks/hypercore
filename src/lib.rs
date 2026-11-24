@@ -84,7 +84,7 @@ mod tree;
 pub use crate::builder::CacheOptionsBuilder;
 pub use crate::builder::HypercoreBuilder;
 pub use crate::common::{HypercoreError, Store};
-pub use crate::core::{AppendOutcome, Hypercore, Info};
+pub use crate::core::{AppendOutcome, GetOptions, Hypercore, Info};
 pub use crate::crypto::{PartialKeypair, generate_signing_key, sign, verify};
 pub use crate::storage::{Storage, StorageTraits};
 pub use ed25519_dalek::{

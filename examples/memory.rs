@@ -1,4 +1,4 @@
-use hypercore::{HypercoreBuilder, HypercoreError, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, HypercoreError, Storage};
 
 /// Example about using an in-memory hypercore.
 #[tokio::main]
@@ -30,9 +30,23 @@ async fn main() {
         .await
         .unwrap();
 
-    // The two values return None, but the last one returns correctly
-    assert!(hypercore.get(2).await.unwrap().is_none());
-    assert!(hypercore.get(3).await.unwrap().is_none());
+    // The two cleared values return None (a plain `get` would wait for a peer to supply
+    // them), but the last one returns correctly
+    let local_only = GetOptions::without_waiting;
+    assert!(
+        hypercore
+            .get_with_options(2, local_only())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hypercore
+            .get_with_options(3, local_only())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         hypercore.get(4).await.unwrap().unwrap(),
         b"third value to keep"
