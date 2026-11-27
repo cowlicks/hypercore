@@ -248,6 +248,11 @@ struct ChannelState {
     // can send the Request message.
     pending_request_indices: VecDeque<u64>,
     pending_missing_nodes: Option<(u64, MissingNodesFuture)>,
+    /// Blocks requested from this peer whose `Data` has not arrived yet. A block in here is not
+    /// requested again: duplicate requests bring duplicate replies, and each reply queues a
+    /// request for the next block, so duplicates used to multiply block after block. A block
+    /// this peer never answers is not retried on it; the waiting `get` times out instead.
+    blocks_requested_in_flight: BTreeSet<u64>,
 
     // (our fork, our length, their length) of the last upgrade Request we sent, so that
     // re-checking every poll does not re-send the same request.
@@ -280,6 +285,7 @@ impl ChannelState {
             pending_data_meta: None,
             pending_request_indices: VecDeque::new(),
             pending_missing_nodes: None,
+            blocks_requested_in_flight: BTreeSet::new(),
             last_upgrade_requested: None,
             core_events: inner.event_subscribe(),
         }
@@ -373,6 +379,7 @@ impl ChannelState {
                             peer_length = self.state.shared.remote_length(),
                             "send Request (block)"
                         );
+                        self.blocks_requested_in_flight.insert(index);
                         self.outgoing.push_back(vec![Message::Request(Request {
                             id: index + 1,
                             fork: info.fork,
@@ -444,6 +451,10 @@ impl ChannelState {
             && let Some(data) = self.incoming_data.pop_front()
         {
             let info = inner.info();
+            // Answered, whether or not it verifies: one that fails can be requested again.
+            if let Some(block) = &data.block {
+                self.blocks_requested_in_flight.remove(&block.index);
+            }
             self.pending_data_meta = Some(DataMeta {
                 has_upgrade: data.upgrade.is_some(),
                 pre_length: info.length,
@@ -592,17 +603,24 @@ impl ChannelState {
     /// requesting them alone fails (JS bundles an upgrade into such a request instead). They
     /// are not lost: once the upgrade lands, sequential download resumes from our old length,
     /// and a waiting `Hypercore::get` re-emits its `Get` on every `DataUpgrade`.
+    ///
+    /// Also drops indices already stored locally, and ones already requested from this peer
+    /// and not yet answered (see `blocks_requested_in_flight`).
     fn pop_requestable_index(&mut self, inner: &HypercoreInner) -> Option<u64> {
         let our_length = inner.info().length;
         while let Some(index) = self.pending_request_indices.pop_front() {
-            if index < our_length {
-                return Some(index);
+            if index >= our_length {
+                trace!(
+                    index,
+                    our_length,
+                    "not requesting block past our verified length; waiting for the upgrade"
+                );
+                continue;
             }
-            trace!(
-                index,
-                our_length,
-                "not requesting block past our verified length; waiting for the upgrade"
-            );
+            if inner.has(index) || self.blocks_requested_in_flight.contains(&index) {
+                continue;
+            }
+            return Some(index);
         }
         None
     }

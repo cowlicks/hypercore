@@ -581,15 +581,20 @@ pub(crate) struct GetFuture {
 
 impl GetFuture {
     /// Drive the background replicator, if one is attached, and wait for an event that could
-    /// mean the block is now obtainable. Returns `Poll::Pending` in every non-error case:
-    /// on such an event it clears `waiting` and wakes itself, so `poll` re-checks the bitfield
-    /// and, if the block is still missing, re-emits `Get`.
+    /// mean the block is now obtainable. Returns `Poll::Pending` in every non-error case, having
+    /// woken itself on such an event so `poll` re-checks the bitfield.
     ///
     /// The events that count:
-    /// - `Have` / `DataUpgrade`: data or a longer verified tree arrived (by replication or by
-    ///   a local append).
+    /// - `Have`: data arrived (by replication or a local append), maybe this block. Only a
+    ///   re-check: the request already sent stands, so nothing is re-emitted. Re-emitting `Get`
+    ///   on every `Have` made requests grow exponentially while downloading, since every reply
+    ///   is itself a `Have`: each block was requested about twice as often as the one before,
+    ///   and the duplicate replies queued ahead of the one that mattered.
+    /// - `DataUpgrade`: the verified tree grew, so a block past the old length may now be
+    ///   requestable. Clears `waiting`, so `poll` re-emits `Get`.
     /// - `PeerSync`: a peer registered or synchronized, or a replicator was attached. A `Get`
-    ///   emitted before that peer existed went unheard, so it has to be emitted again.
+    ///   emitted before that peer existed went unheard, so it is re-emitted as for
+    ///   `DataUpgrade`.
     #[cfg(feature = "replication")]
     fn poll_background_and_wait(
         &mut self,
@@ -616,7 +621,11 @@ impl GetFuture {
             .expect("poll_background_and_wait is only called while subscribed");
         loop {
             match Pin::new(&mut *rx).poll_next(cx) {
-                Poll::Ready(Some(Event::Have(_) | Event::DataUpgrade(_) | Event::PeerSync(_))) => {
+                Poll::Ready(Some(Event::Have(_))) => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Event::DataUpgrade(_) | Event::PeerSync(_))) => {
                     self.waiting = None;
                     cx.waker().wake_by_ref();
                     return Poll::Pending;

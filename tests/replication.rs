@@ -540,6 +540,43 @@ async fn replicate_many_blocks() {
     reader_rep.abort();
 }
 
+/// Downloading a long run of blocks one `get` at a time, the way a reader streams a podcast
+/// episode from `hyperblobs`. A waiting `get` used to re-send its request on every `Have`, and
+/// every reply is a `Have`, so each block was requested about twice as often as the one before;
+/// the duplicate replies queued ahead of the ones that mattered, and around block 34 a `get` timed
+/// out. Seen streaming a real 485-block episode through the hrss aggregator.
+#[tokio::test(flavor = "multi_thread")]
+async fn sequential_gets_of_many_blocks_do_not_stall() {
+    const BLOCKS: usize = 100;
+    let data: Vec<Vec<u8>> = (0..BLOCKS).map(|i| vec![(i % 251) as u8; 1024]).collect();
+    let slices: Vec<&[u8]> = data.iter().map(|d| d.as_slice()).collect();
+    let (writer, reader) = make_writer_reader(&slices).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    let reader_rep = tokio::spawn(reader.replicate(reader_stream));
+
+    // Learn the length first, as the aggregator does before serving a feed.
+    reader.update(update_opts(5_000)).await.unwrap();
+    assert_eq!(reader.info().length, BLOCKS as u64);
+    eprintln!(
+        "blocks already local before the gets: {}",
+        (0..BLOCKS as u64).filter(|&i| reader.has(i)).count()
+    );
+
+    let started = std::time::Instant::now();
+    for (index, expected) in data.iter().enumerate() {
+        let block = reader
+            .get_with_options(index as u64, GetOptions::with_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap_or_else(|e| panic!("block {index} after {:?}: {e}", started.elapsed()));
+        assert_eq!(block.as_ref(), Some(expected), "block {index}");
+    }
+    eprintln!("{BLOCKS} sequential gets took {:?}", started.elapsed());
+
+    writer_rep.abort();
+    reader_rep.abort();
+}
+
 /// Polls both replicators, in one task, until `reader_has_caught_up` holds after a round, so
 /// the test decides exactly when replication stops making progress.
 async fn replicate_until(
