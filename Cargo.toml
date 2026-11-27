@@ -39,6 +39,7 @@ intmap = "2"
 moka = { version = "0.12", optional = true, features = ["sync"] }
 async-broadcast = { version = "0.7.1", optional = true }
 futures-lite = "2.6.1"
+range-set-blaze = { version = "0.4.4", optional = true }
 
 [dependencies.hypercore_schema]
 version = "0.2.0"
@@ -84,7 +85,7 @@ tracing-subscriber = { version = "0.3.16", features = ["env-filter", "fmt"] }
 
 [features]
 default = ["sparse", "replication", "cache"]
-replication = ["dep:async-broadcast", "dep:hypercore-protocol", "dep:hypercore_handshake"]
+replication = ["dep:async-broadcast", "dep:range-set-blaze", "dep:hypercore-protocol", "dep:hypercore_handshake"]
 sparse = ["random-access-disk/sparse"]
 cache = ["moka"]
 # Used only in interoperability tests under tests/js-interop which use the javascript version of hypercore

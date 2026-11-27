@@ -23,6 +23,7 @@ use hypercore_protocol::{
     Channel, Message, Protocol, discovery_key,
     schema::{Data, Range, Request, Synchronize},
 };
+use range_set_blaze::RangeSetBlaze;
 use tracing::{error, trace, warn};
 
 use crate::{
@@ -115,24 +116,29 @@ pub trait CoreMethods: CoreInfo {
 
 // ── Remote bitfield ────────────────────────────────────────────────────────────
 
-struct RemoteBitfield(BTreeSet<u64>);
+/// Which blocks a remote peer says it has. Stored as a set of ranges, because peers announce
+/// what they have as contiguous runs, so this stays small even for long cores.
+struct RemoteBitfield(RangeSetBlaze<u64>);
 
 impl RemoteBitfield {
     fn new() -> Self {
-        Self(BTreeSet::new())
+        Self(RangeSetBlaze::new())
     }
 
     fn get(&self, index: u64) -> bool {
-        self.0.contains(&index)
+        self.0.contains(index)
     }
 
     fn set_range(&mut self, start: u64, length: u64, value: bool) {
-        for i in start..(start + length) {
-            if value {
-                self.0.insert(i);
-            } else {
-                self.0.remove(&i);
-            }
+        // `range-set-blaze` panics on an empty `start..start`, and a peer may send length 0.
+        if length == 0 {
+            return;
+        }
+        let range = start..=(start + length - 1);
+        if value {
+            self.0.ranges_insert(range);
+        } else {
+            self.0 = &self.0 - &RangeSetBlaze::from_iter([range]);
         }
     }
 }
@@ -1007,5 +1013,37 @@ impl Hypercore {
         channel: Channel,
     ) -> impl Future<Output = Result<(), HypercoreError>> + Send + 'static {
         ChannelReplicator::new(self.inner.clone(), channel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteBitfield;
+
+    #[test]
+    fn remote_bitfield_set_range() {
+        let mut remote_bitfield = RemoteBitfield::new();
+        for index in 0..20 {
+            assert!(!remote_bitfield.get(index));
+        }
+
+        remote_bitfield.set_range(2, 3, true);
+        for index in [2, 3, 4] {
+            assert!(remote_bitfield.get(index));
+        }
+        assert!(!remote_bitfield.get(1));
+        assert!(!remote_bitfield.get(5));
+
+        remote_bitfield.set_range(3, 2, false);
+        assert!(remote_bitfield.get(2));
+        for index in [3, 4] {
+            assert!(!remote_bitfield.get(index));
+        }
+
+        // Zero-length ranges are a no-op rather than a panic.
+        remote_bitfield.set_range(10, 0, true);
+        remote_bitfield.set_range(2, 0, false);
+        assert!(!remote_bitfield.get(10));
+        assert!(remote_bitfield.get(2));
     }
 }
