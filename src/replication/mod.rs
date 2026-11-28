@@ -117,7 +117,8 @@ pub trait CoreMethods: CoreInfo {
 }
 
 /// How many block requests for download ranges may be on the wire to one peer at once.
-/// JS starts its window at 16 and grows it to 512 (`DEFAULT_MAX_INFLIGHT`); this one is fixed.
+/// JS v10.31.10 allows 32 to 512 (`DEFAULT_MAX_INFLIGHT`), scaled up by the connection's RTT
+/// past 50 ms (`getMaxInflight`); this one is fixed.
 const MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER: usize = 16;
 
 // ── Remote bitfield ────────────────────────────────────────────────────────────
