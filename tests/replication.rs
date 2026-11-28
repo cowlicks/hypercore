@@ -305,6 +305,7 @@ async fn replicate_data_before_connect() {
 
     let writer_rep = tokio::spawn(writer.replicate(writer_stream));
     let reader_rep = tokio::spawn(reader.replicate(reader_stream));
+    let _download_everything = reader.download(0..);
 
     wait_for_length(&reader, 2).await;
 
@@ -322,6 +323,7 @@ async fn replicate_data_after_connect() {
 
     let writer_rep = tokio::spawn(writer.replicate(writer_stream));
     let reader_rep = tokio::spawn(reader.replicate(reader_stream));
+    let _download_everything = reader.download(0..);
 
     writer.append(b"late data").await.unwrap();
 
@@ -525,6 +527,7 @@ async fn replicate_many_blocks() {
 
     let writer_rep = tokio::spawn(writer.replicate(writer_stream));
     let reader_rep = tokio::spawn(reader.replicate(reader_stream));
+    let _download_everything = reader.download(0..);
 
     wait_for_length(&reader, 10).await;
 
@@ -761,6 +764,7 @@ async fn an_upgrade_request_that_arrives_while_a_block_proof_is_being_built_is_a
         writer.append(&[index as u8]).await.unwrap();
     }
     let reader = make_replica(&writer).await;
+    let _download_everything = reader.download(0..);
     let (writer_stream, reader_stream) = connected_pair();
     let mut writer_replication = writer.replicate(writer_stream);
     let mut reader_replication = reader.replicate(reader_stream);
@@ -804,8 +808,8 @@ async fn download_done_within_5s(download: &hypercore::replication::Download) {
         .unwrap();
 }
 
-/// A bounded download fetches its blocks with no `get` at all, and `done` drives the replicator
-/// attached to the reader while it waits, as `get` does.
+/// A bounded download fetches its blocks, and only those, with no `get` at all. `done` drives
+/// the replicator attached to the reader while it waits, as `get` does.
 #[tokio::test]
 async fn download_fetches_a_bounded_range_without_gets() {
     let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
@@ -826,6 +830,7 @@ async fn download_fetches_a_bounded_range_without_gets() {
             Some(vec![index as u8])
         );
     }
+    assert_eq!(local_blocks(&reader, 10), (2..7).collect::<Vec<_>>());
     writer_rep.abort();
 }
 
@@ -918,4 +923,36 @@ async fn download_from_two_peers() {
     ] {
         rep.abort();
     }
+}
+
+/// Dropping a `Download` stops new requests for its blocks. Only those already on the wire
+/// (at most one window's worth) still arrive.
+#[tokio::test]
+async fn dropping_a_download_stops_it() {
+    const BLOCKS: u8 = 200;
+    let (writer, reader) = make_writer_with_blocks_and_reader(BLOCKS).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let mut reader_replication = reader.replicate(reader_stream);
+
+    let download = reader.download(0..BLOCKS as u64);
+    replicate_until(&mut writer_replication, &mut reader_replication, || {
+        reader.has(0)
+    })
+    .await;
+    drop(download);
+    while_replicating(
+        &mut writer_replication,
+        &mut reader_replication,
+        tokio::time::sleep(Duration::from_millis(200)),
+    )
+    .await;
+
+    let downloaded = local_blocks(&reader, BLOCKS as u64).len();
+    // Block 0, which was in when the download was dropped, plus at most
+    // `MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER` (16) requests still outstanding.
+    assert!(
+        (1..=17).contains(&downloaded),
+        "{downloaded} blocks arrived after the download was dropped"
+    );
 }

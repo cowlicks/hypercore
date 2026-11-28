@@ -227,17 +227,6 @@ impl Default for PeerState {
     }
 }
 
-// ── DataMeta ───────────────────────────────────────────────────────────────────
-
-/// Saved from a Data message; used after verify_and_apply completes to decide
-/// what to request next.
-struct DataMeta {
-    has_upgrade: bool,
-    pre_length: u64,
-    remote_length: u64,
-    block_index: Option<u64>,
-}
-
 // ── ChannelState ───────────────────────────────────────────────────────────────
 
 struct ChannelState {
@@ -262,7 +251,8 @@ struct ChannelState {
 
     // Incoming Data → verify_and_apply_proof
     pending_verify_apply: Option<VerifyAndApplyProofFuture>,
-    pending_data_meta: Option<DataMeta>,
+    /// The Data being applied carries an upgrade, so `upgrade_inflight` clears once it is.
+    pending_data_has_upgrade: bool,
 
     // Block request queue: each index needs a missing_nodes call before we
     // can send the Request message.
@@ -302,7 +292,7 @@ impl ChannelState {
             pending_create_proof_id: 0,
             pending_create_proof_fork: 0,
             pending_verify_apply: None,
-            pending_data_meta: None,
+            pending_data_has_upgrade: false,
             pending_request_indices: VecDeque::new(),
             pending_missing_nodes: None,
             blocks_requested_in_flight: BTreeSet::new(),
@@ -471,51 +461,25 @@ impl ChannelState {
         if self.pending_verify_apply.is_none()
             && let Some(data) = self.incoming_data.pop_front()
         {
-            let info = inner.info();
             // Answered, whether or not it verifies: one that fails can be requested again.
             if let Some(block) = &data.block {
                 self.release_block_request(block.index, inner);
             }
-            self.pending_data_meta = Some(DataMeta {
-                has_upgrade: data.upgrade.is_some(),
-                pre_length: info.length,
-                remote_length: self.state.shared.remote_length(),
-                block_index: data.block.as_ref().map(|b| b.index),
-            });
+            self.pending_data_has_upgrade = data.upgrade.is_some();
             self.pending_verify_apply = Some(inner.verify_and_apply_proof(data.into_proof()));
         }
         if let Some(ref mut fut) = self.pending_verify_apply {
             match Pin::new(fut).poll(cx) {
-                Poll::Ready(Ok(_applied)) => {
+                // Nothing is requested on the back of a reply: blocks are fetched only for a
+                // waiting `get` or a download range (`next_block_to_request`), as in JS.
+                Poll::Ready(result) => {
                     self.pending_verify_apply = None;
-                    // A request slot freed up, and the next Data may be queued.
-                    cx.waker().wake_by_ref();
-                    if let Some(meta) = self.pending_data_meta.take() {
-                        if meta.has_upgrade {
-                            self.state.shared.set_upgrade_inflight(false);
-                        }
-                        let next_index = if meta.has_upgrade {
-                            (meta.pre_length < meta.remote_length).then_some(meta.pre_length)
-                        } else {
-                            meta.block_index
-                                .filter(|&i| i < meta.remote_length.saturating_sub(1))
-                                .map(|i| i + 1)
-                        };
-                        if let Some(idx) = next_index {
-                            self.pending_request_indices.push_front(idx);
-                            cx.waker().wake_by_ref();
-                        }
-                    }
-                }
-                Poll::Ready(Err(e)) => {
-                    if self
-                        .pending_data_meta
-                        .take()
-                        .is_some_and(|meta| meta.has_upgrade)
-                    {
+                    if std::mem::take(&mut self.pending_data_has_upgrade) {
                         self.state.shared.set_upgrade_inflight(false);
                     }
-                    return Poll::Ready(Err(e));
+                    result?;
+                    // A request slot freed up, and the next Data may be queued.
+                    cx.waker().wake_by_ref();
                 }
                 Poll::Pending => {}
             }
