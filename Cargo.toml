@@ -38,7 +38,6 @@ crc32fast = "1"
 intmap = "2"
 moka = { version = "0.12", optional = true, features = ["sync"] }
 async-broadcast = "0.7.1"
-futures-lite = "2.6.1"
 range-set-blaze = "0.4.4"
 
 [dependencies.hypercore_schema]
