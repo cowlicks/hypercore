@@ -956,3 +956,135 @@ async fn dropping_a_download_stops_it() {
         "{downloaded} blocks arrived after the download was dropped"
     );
 }
+
+/// A seeder holding a full copy of `writer`'s core, copied over a connection that is then closed.
+async fn make_full_seeder(writer: &Hypercore) -> Hypercore {
+    let seeder = make_replica(writer).await;
+    let (writer_side, seeder_side) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_side));
+    let seeder_rep = tokio::spawn(seeder.replicate(seeder_side));
+    download_done_within_5s(&seeder.download(0..writer.info().length)).await;
+    writer_rep.abort();
+    seeder_rep.abort();
+    seeder
+}
+
+/// Poll until `core` stores exactly `expected` of blocks `0..length`, or fail after 5 seconds.
+async fn wait_for_local_blocks(core: &Hypercore, length: u64, expected: &[u64]) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while local_blocks(core, length) != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "local blocks stuck at {:?}, expected {expected:?}",
+            local_blocks(core, length)
+        )
+    });
+}
+
+/// A peer asked for a block it advertised but no longer has answers `NoData`, so the block is
+/// asked of another peer at once instead of waiting on the first. The seeder advertises block 5
+/// when the reader connects and clears it afterwards (`clear` doesn't tell peers). It used to
+/// answer nothing, and the reader's claim on block 5 kept every other peer from being asked.
+#[tokio::test]
+async fn a_peer_that_cannot_serve_a_block_answers_no_data_and_another_peer_is_asked() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
+    let mut seeder = make_full_seeder(&writer).await;
+
+    let (seeder_side, reader_side) = connected_pair();
+    let seeder_rep = tokio::spawn(seeder.replicate(seeder_side));
+    let reader_seeder_rep = tokio::spawn(reader.replicate(reader_side));
+    // The seeder's Range (all 10 blocks) arrives with its first Synchronize, before the upgrade.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reader.info().length < 10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reader never learned the seeder's length");
+    seeder.clear(5, 6).await.unwrap();
+
+    let download = reader.download(0..10);
+    let all_but_block_5: Vec<u64> = (0..10).filter(|&index| index != 5).collect();
+    wait_for_local_blocks(&reader, 10, &all_but_block_5).await;
+
+    // Only the writer has block 5. Well inside the request timeout, so `NoData` is what frees it.
+    let (writer_side, reader_side) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_side));
+    let reader_writer_rep = tokio::spawn(reader.replicate(reader_side));
+    download_done_within_5s(&download).await;
+
+    for rep in [seeder_rep, reader_seeder_rep, writer_rep, reader_writer_rep] {
+        rep.abort();
+    }
+}
+
+/// A peer that stops answering without closing the connection: its requests time out and are
+/// asked of another peer. Its side of the connection is simply never polled again. The clock is
+/// paused, so the 20 s timeout passes as soon as everything else is idle.
+#[tokio::test(start_paused = true)]
+async fn block_requests_a_silent_peer_never_answers_time_out_and_go_to_another_peer() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
+    let seeder = make_full_seeder(&writer).await;
+
+    let (seeder_side, reader_side) = connected_pair();
+    let mut seeder_replication = seeder.replicate(seeder_side);
+    let reader_seeder_rep = tokio::spawn(reader.replicate(reader_side));
+    // Poll the seeder until the reader has heard what it has, then never again.
+    tokio::select! {
+        result = &mut seeder_replication => panic!("seeder replication ended: {result:?}"),
+        _ = async {
+            while reader.info().length < 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    let started = tokio::time::Instant::now();
+    let download = reader.download(0..10);
+    // Let the reader send its requests to the silent seeder before the writer appears.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        local_blocks(&reader, 10).is_empty(),
+        "precondition: the silent seeder served nothing"
+    );
+
+    let (writer_side, reader_side) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_side));
+    let reader_writer_rep = tokio::spawn(reader.replicate(reader_side));
+    tokio::time::timeout(Duration::from_secs(60), download.done())
+        .await
+        .expect("blocks requested from the silent seeder were never asked of the writer")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(20),
+        "finished in {:?}, before any request could have timed out",
+        started.elapsed()
+    );
+
+    drop(seeder_replication);
+    for rep in [reader_seeder_rep, writer_rep, reader_writer_rep] {
+        rep.abort();
+    }
+}
+
+/// A peer missing a block in the middle still advertises, and serves, the blocks after it. It
+/// used to advertise only its contiguous prefix, so a reader that had streamed part of a feed
+/// could serve none of it to peers that connected later.
+#[tokio::test]
+async fn a_peer_with_a_gap_advertises_the_blocks_after_it() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
+    let mut seeder = make_full_seeder(&writer).await;
+    seeder.clear(5, 6).await.unwrap();
+
+    let (seeder_side, reader_side) = connected_pair();
+    let seeder_rep = tokio::spawn(seeder.replicate(seeder_side));
+    let reader_rep = tokio::spawn(reader.replicate(reader_side));
+    download_done_within_5s(&reader.download(6..10)).await;
+    assert_eq!(local_blocks(&reader, 10), vec![6, 7, 8, 9]);
+
+    seeder_rep.abort();
+    reader_rep.abort();
+}

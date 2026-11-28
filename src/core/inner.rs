@@ -308,7 +308,39 @@ pub(crate) type DownloadRangeRegistry =
 /// channel goes away its `Weak` dies, and the block can be requested from another peer.
 #[cfg(feature = "replication")]
 pub(crate) type BlockRequestsInFlight =
-    Arc<Mutex<std::collections::BTreeMap<u64, Weak<crate::replication::PeerSyncState>>>>;
+    Arc<Mutex<std::collections::BTreeMap<u64, BlockRequestClaim>>>;
+
+/// Who has a block request on the wire, and since when. See [`BlockRequestsInFlight`].
+#[cfg(feature = "replication")]
+#[derive(Debug)]
+pub(crate) struct BlockRequestClaim {
+    pub(crate) owner: Weak<crate::replication::PeerSyncState>,
+    pub(crate) claimed_at: std::time::Instant,
+}
+
+/// Describe who holds the request for block `index`, for a log line about a block that is not
+/// arriving.
+#[cfg(feature = "replication")]
+pub(crate) fn describe_block_request_claim(
+    block_requests_in_flight: &BlockRequestsInFlight,
+    index: u64,
+) -> String {
+    let in_flight = block_requests_in_flight.lock().unwrap();
+    match in_flight.get(&index) {
+        None => "no peer has a request for it on the wire".to_string(),
+        Some(claim) => match claim.owner.upgrade() {
+            Some(owner) => format!(
+                "peer {} has had a request for it on the wire for {:?}",
+                owner.peer_id,
+                claim.claimed_at.elapsed()
+            ),
+            None => format!(
+                "it was requested from a peer that has gone away, {:?} ago",
+                claim.claimed_at.elapsed()
+            ),
+        },
+    }
+}
 
 /// What [`poll_attached_replicator`] found.
 #[cfg(feature = "replication")]
@@ -463,6 +495,31 @@ impl HypercoreInner {
         ranges.iter().filter_map(Weak::upgrade).collect()
     }
 
+    /// The runs of blocks stored locally, as `(start, length)`, within the verified length.
+    #[cfg(feature = "replication")]
+    pub(crate) fn local_block_runs(&self) -> Vec<(u64, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let length = inner.tree.length;
+        let mut runs = Vec::new();
+        let mut from = 0;
+        while from < length {
+            let Some(run_start) = inner.bitfield.index_of(true, from) else {
+                break;
+            };
+            if run_start >= length {
+                break;
+            }
+            let run_end = inner
+                .bitfield
+                .index_of(false, run_start)
+                .expect("a bitfield always has unset bits past its last page")
+                .min(length);
+            runs.push((run_start, run_end - run_start));
+            from = run_end;
+        }
+        runs
+    }
+
     /// The first block at or after `index` that is not stored locally.
     #[cfg(feature = "replication")]
     pub(crate) fn first_missing_block_at_or_after(&self, index: u64) -> u64 {
@@ -485,11 +542,18 @@ impl HypercoreInner {
         let mut in_flight = self.block_requests_in_flight.lock().unwrap();
         if in_flight
             .get(&index)
-            .is_some_and(|owner| owner.strong_count() > 0)
+            .is_some_and(|claim| claim.owner.strong_count() > 0)
         {
             return false;
         }
-        in_flight.insert(index, Arc::downgrade(peer));
+        tracing::trace!(index, peer_id = peer.peer_id, "claim block request");
+        in_flight.insert(
+            index,
+            BlockRequestClaim {
+                owner: Arc::downgrade(peer),
+                claimed_at: std::time::Instant::now(),
+            },
+        );
         true
     }
 
@@ -504,9 +568,15 @@ impl HypercoreInner {
         let mut in_flight = self.block_requests_in_flight.lock().unwrap();
         if in_flight
             .get(&index)
-            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(peer)))
+            .is_some_and(|claim| std::ptr::eq(claim.owner.as_ptr(), Arc::as_ptr(peer)))
+            && let Some(claim) = in_flight.remove(&index)
         {
-            in_flight.remove(&index);
+            tracing::trace!(
+                index,
+                peer_id = peer.peer_id,
+                held_for = ?claim.claimed_at.elapsed(),
+                "release block request"
+            );
         }
     }
     pub(crate) fn append_outcome(&self) -> AppendOutcome {
@@ -588,6 +658,8 @@ impl HypercoreInner {
             waiting: None,
             #[cfg(feature = "replication")]
             timeout_sleep: None,
+            #[cfg(feature = "replication")]
+            block_requests_in_flight: self.block_requests_in_flight.clone(),
         }
     }
 
@@ -674,6 +746,9 @@ impl Future for CreateProofFuture {
                                 waiting: None,
                                 #[cfg(feature = "replication")]
                                 timeout_sleep: None,
+                                // Never waits, so never times out.
+                                #[cfg(feature = "replication")]
+                                block_requests_in_flight: Default::default(),
                             });
                             continue;
                         }
@@ -715,6 +790,9 @@ pub(crate) struct GetFuture {
     /// Started on the first miss, from [`GetOptions::timeout`].
     #[cfg(feature = "replication")]
     timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// For saying who holds the block's request when the wait times out.
+    #[cfg(feature = "replication")]
+    block_requests_in_flight: BlockRequestsInFlight,
 }
 
 impl GetFuture {
@@ -733,6 +811,9 @@ impl GetFuture {
     /// - `PeerSync`: a peer registered or synchronized, or a replicator was attached. A `Get`
     ///   emitted before that peer existed went unheard, so it is re-emitted as for
     ///   `DataUpgrade`.
+    /// - `BlockRequestReleased`: a peer answered `NoData` or timed out, and the replicators
+    ///   that skipped this block while that peer held its request have dropped it from their
+    ///   queues. Re-emitted as for `DataUpgrade`.
     #[cfg(feature = "replication")]
     fn poll_background_and_wait(
         &mut self,
@@ -757,7 +838,9 @@ impl GetFuture {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                Poll::Ready(Some(Event::DataUpgrade(_) | Event::PeerSync(_))) => {
+                Poll::Ready(Some(
+                    Event::DataUpgrade(_) | Event::PeerSync(_) | Event::BlockRequestReleased(_),
+                )) => {
                     self.waiting = None;
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
@@ -810,8 +893,16 @@ impl GetFuture {
         if let Some(sleep) = self.timeout_sleep.as_mut()
             && sleep.as_mut().poll(cx).is_ready()
         {
+            let claim = describe_block_request_claim(&self.block_requests_in_flight, self.index);
+            tracing::warn!(
+                index = self.index,
+                "get timed out waiting for the block: {claim}"
+            );
             return Poll::Ready(Err(HypercoreError::Timeout {
-                context: format!("Hypercore::get timed out waiting for block {}", self.index),
+                context: format!(
+                    "Hypercore::get timed out waiting for block {}: {claim}",
+                    self.index
+                ),
             }));
         }
 

@@ -58,6 +58,12 @@ pub struct PeerSync {}
 #[derive(Debug, Clone)]
 pub struct Upgrade {}
 
+/// Emitted when a block request is given up on, because the peer answered `NoData` or did not
+/// answer in time, so the block can be requested again: waiting `get`s re-emit `Get`, and
+/// replicators rescan their download ranges. Payload-free like [`PeerSync`].
+#[derive(Debug, Clone)]
+pub struct BlockRequestReleased {}
+
 /// Emitted by [`crate::Hypercore::download`] to wake replicators so they start requesting the
 /// new range. Payload-free like [`PeerSync`]: replicators read the ranges from the core.
 #[derive(Debug, Clone)]
@@ -78,6 +84,8 @@ pub enum Event {
     Upgrade(Upgrade),
     /// Emitted when a download range is added
     DownloadRequested(DownloadRequested),
+    /// Emitted when a block request is given up on, so the block can be requested again
+    BlockRequestReleased(BlockRequestReleased),
 }
 
 /// Derive From<msg> for Enum where enum variant and msg have the same name
@@ -97,6 +105,7 @@ impl_from_for_enum_variant!(Event, Have);
 impl_from_for_enum_variant!(Event, PeerSync);
 impl_from_for_enum_variant!(Event, Upgrade);
 impl_from_for_enum_variant!(Event, DownloadRequested);
+impl_from_for_enum_variant!(Event, BlockRequestReleased);
 
 #[derive(Debug)]
 pub(crate) struct Events {

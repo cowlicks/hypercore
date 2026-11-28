@@ -4,7 +4,7 @@ pub mod events;
 mod update;
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
     pin::Pin,
@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use futures::{
@@ -22,10 +23,10 @@ use futures::{
 use hypercore_handshake::CipherTrait;
 use hypercore_protocol::{
     Channel, Message, Protocol, discovery_key,
-    schema::{Data, Range, Request, Synchronize},
+    schema::{Cancel, Data, NoData, Range, Request, Synchronize},
 };
 use range_set_blaze::RangeSetBlaze;
-use tracing::{error, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 use crate::{
     AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair,
@@ -121,6 +122,26 @@ pub trait CoreMethods: CoreInfo {
 /// past 50 ms (`getMaxInflight`); this one is fixed.
 const MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER: usize = 16;
 
+/// How long a block request may go unanswered before it is released, so another peer (or this
+/// one) can be asked. JS has no such timeout; it is the backstop for a peer that neither
+/// answers nor sends `NoData` nor closes. Generous because UDX recovers a lost packet only
+/// after a retransmit timeout of at least a second, and repeated losses compound.
+const BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Request id of the upgrade request: one per peer at a time.
+const UPGRADE_REQUEST_ID: u64 = 1;
+
+/// A block request's id: its index plus 2, so a `NoData` names the block it answers and never
+/// collides with [`UPGRADE_REQUEST_ID`]. 0 stays unused (JS uses it for fork-conflict checks).
+fn block_request_id(index: u64) -> u64 {
+    index + 2
+}
+
+/// Inverse of [`block_request_id`].
+fn block_index_of_request_id(request_id: u64) -> Option<u64> {
+    request_id.checked_sub(2)
+}
+
 // ── Remote bitfield ────────────────────────────────────────────────────────────
 
 /// Which blocks a remote peer says it has. Stored as a set of ranges, because peers announce
@@ -180,8 +201,10 @@ macro_rules! atomic_accessors {
 /// Owned by the [`ChannelState`] that writes it. The core holds only [`std::sync::Weak`]
 /// observers, so when a channel goes away its entry simply becomes unreachable and is pruned
 /// on the next read; there is no deregistration to get wrong.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PeerSyncState {
+    /// Unique in this process, for telling peers apart in logs.
+    pub(crate) peer_id: u64,
     /// The peer has sent us at least one [`Synchronize`].
     remote_synced: AtomicBool,
     remote_fork: AtomicU64,
@@ -192,6 +215,21 @@ pub(crate) struct PeerSyncState {
     length_acked: AtomicU64,
     /// An upgrade [`Request`] is on the wire and its [`Data`] has not been applied yet.
     upgrade_inflight: AtomicBool,
+}
+
+impl Default for PeerSyncState {
+    fn default() -> Self {
+        static NEXT_PEER_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            peer_id: NEXT_PEER_ID.fetch_add(1, Ordering::Relaxed),
+            remote_synced: AtomicBool::default(),
+            remote_fork: AtomicU64::default(),
+            remote_length: AtomicU64::default(),
+            remote_can_upgrade: AtomicBool::default(),
+            length_acked: AtomicU64::default(),
+            upgrade_inflight: AtomicBool::default(),
+        }
+    }
 }
 
 impl PeerSyncState {
@@ -260,10 +298,17 @@ struct ChannelState {
     pending_request_indices: VecDeque<u64>,
     pending_missing_nodes: Option<(u64, MissingNodesFuture)>,
     /// Blocks claimed for a request to this peer (see [`HypercoreInner::try_claim_block_request`])
-    /// whose `Data` has not arrived yet, including ones still waiting on `missing_nodes`. It
-    /// caps download-range requests at [`MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER`]. A block this
-    /// peer never answers is not retried; a waiting `get` times out instead.
-    blocks_requested_in_flight: BTreeSet<u64>,
+    /// whose `Data` or `NoData` has not arrived yet, including ones still waiting on
+    /// `missing_nodes`, with when each was claimed. It caps download-range requests at
+    /// [`MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER`], and a request older than
+    /// [`BLOCK_REQUEST_TIMEOUT`] is released so the block can be asked for again.
+    blocks_requested_in_flight: BTreeMap<u64, tokio::time::Instant>,
+    /// Fires when the oldest request in `blocks_requested_in_flight` times out.
+    block_request_timeout: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Blocks this peer answered `NoData` for or left unanswered past
+    /// [`BLOCK_REQUEST_TIMEOUT`]. Not asked of it again, though it may still advertise them, so
+    /// another peer gets the request instead of this one retrying in a loop.
+    blocks_this_peer_did_not_serve: BTreeSet<u64>,
 
     // (our fork, our length, their length) of the last upgrade Request we sent, so that
     // re-checking every poll does not re-send the same request.
@@ -279,6 +324,7 @@ impl ChannelState {
     /// all the deregistration there is.
     fn new(channel: Channel, inner: &HypercoreInner) -> Self {
         let state = PeerState::default();
+        debug!(peer_id = state.shared.peer_id, "replication channel opened");
         inner.register_peer(&state.shared);
         inner.send_event(events::PeerSync {});
         Self {
@@ -296,7 +342,9 @@ impl ChannelState {
             pending_data_has_upgrade: false,
             pending_request_indices: VecDeque::new(),
             pending_missing_nodes: None,
-            blocks_requested_in_flight: BTreeSet::new(),
+            blocks_requested_in_flight: BTreeMap::new(),
+            block_request_timeout: None,
+            blocks_this_peer_did_not_serve: BTreeSet::new(),
             last_upgrade_requested: None,
             core_events: inner.event_subscribe(),
         }
@@ -339,11 +387,15 @@ impl ChannelState {
                 uploading: true,
                 downloading: true,
             })];
-            if info.contiguous_length > 0 {
+            // Every run of blocks we hold, not just the contiguous prefix: a reader that has
+            // streamed part of a feed can serve those blocks to peers that connect later. (JS
+            // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
+            // `Want` nor `Bitfield`, and `Range` is understood by both.)
+            for (start, length) in inner.local_block_runs() {
                 msgs.push(Message::Range(Range {
                     drop: false,
-                    start: 0,
-                    length: info.contiguous_length,
+                    start,
+                    length,
                 }));
             }
             trace!(
@@ -393,7 +445,7 @@ impl ChannelState {
                             "send Request (block)"
                         );
                         self.outgoing.push_back(vec![Message::Request(Request {
-                            id: index + 1,
+                            id: block_request_id(index),
                             fork: info.fork,
                             block: Some(RequestBlock { index, nodes }),
                             hash: None,
@@ -441,17 +493,28 @@ impl ChannelState {
                     if !self.incoming_requests.is_empty() {
                         cx.waker().wake_by_ref();
                     }
-                    if let Some(proof) = maybe_proof {
-                        self.outgoing.push_back(vec![Message::Data(Data {
+                    let reply = match maybe_proof {
+                        Some(proof) => Message::Data(Data {
                             request: req_id,
                             fork: req_fork,
                             hash: proof.hash,
                             block: proof.block,
                             seek: proof.seek,
                             upgrade: proof.upgrade,
-                        })]);
-                        cx.waker().wake_by_ref();
-                    }
+                        }),
+                        // We can't serve it (say, a block we no longer have). Say so, as JS
+                        // does, so the peer asks someone else instead of waiting on us.
+                        None => {
+                            debug!(
+                                peer_id = self.state.shared.peer_id,
+                                request_id = req_id,
+                                "send NoData"
+                            );
+                            Message::NoData(NoData { request: req_id })
+                        }
+                    };
+                    self.outgoing.push_back(vec![reply]);
+                    cx.waker().wake_by_ref();
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
@@ -485,6 +548,9 @@ impl ChannelState {
                 Poll::Pending => {}
             }
         }
+
+        // ── Release block requests that have gone unanswered too long ──────────
+        self.release_timed_out_block_requests(cx, inner);
 
         // ── Re-check whether we should ask this peer for an upgrade ────────────
         // The peer's Synchronize may have arrived at a moment when we could not act on it
@@ -529,9 +595,14 @@ impl ChannelState {
                 }
                 self.incoming_data.push_back(data);
             }
-            Message::Range(Range { start, length, .. }) => {
-                self.state.remote_bitfield.set_range(start, length, true);
+            Message::Range(Range {
+                start,
+                length,
+                drop,
+            }) => {
+                self.state.remote_bitfield.set_range(start, length, !drop);
             }
+            Message::NoData(NoData { request }) => self.on_no_data(request, inner),
             _ => {}
         }
     }
@@ -589,8 +660,76 @@ impl ChannelState {
         let index = self
             .pop_block_wanted_by_get(inner)
             .or_else(|| self.next_block_in_download_ranges(inner))?;
-        self.blocks_requested_in_flight.insert(index);
+        self.blocks_requested_in_flight
+            .insert(index, tokio::time::Instant::now());
         Some(index)
+    }
+
+    /// The peer can't serve one of our requests. Release a block request so another peer is
+    /// asked; for the upgrade request, stop waiting on it (the same request is not re-sent to
+    /// this peer until our length or theirs changes).
+    fn on_no_data(&mut self, request_id: u64, inner: &HypercoreInner) {
+        let peer_id = self.state.shared.peer_id;
+        if request_id == UPGRADE_REQUEST_ID {
+            debug!(peer_id, "recv NoData for our upgrade request");
+            self.state.shared.set_upgrade_inflight(false);
+            return;
+        }
+        let Some(index) = block_index_of_request_id(request_id) else {
+            return;
+        };
+        if !self.blocks_requested_in_flight.contains_key(&index) {
+            return;
+        }
+        debug!(peer_id, index, "recv NoData for a block; asking elsewhere");
+        self.release_block_request(index, inner);
+        self.blocks_this_peer_did_not_serve.insert(index);
+        inner.send_event(events::BlockRequestReleased {});
+    }
+
+    /// Release requests this peer has left unanswered for [`BLOCK_REQUEST_TIMEOUT`], tell it
+    /// with `Cancel`, and wake whoever wants those blocks so they are asked for again. Arms
+    /// [`Self::block_request_timeout`] for the oldest request still waiting.
+    fn release_timed_out_block_requests(&mut self, cx: &mut Context<'_>, inner: &HypercoreInner) {
+        let now = tokio::time::Instant::now();
+        let timed_out: Vec<u64> = self
+            .blocks_requested_in_flight
+            .iter()
+            .filter(|(_, requested_at)| now.duration_since(**requested_at) >= BLOCK_REQUEST_TIMEOUT)
+            .map(|(index, _)| *index)
+            .collect();
+        for &index in &timed_out {
+            warn!(
+                peer_id = self.state.shared.peer_id,
+                index,
+                timeout = ?BLOCK_REQUEST_TIMEOUT,
+                "block request unanswered; releasing it so the block is asked for again"
+            );
+            self.release_block_request(index, inner);
+            self.blocks_this_peer_did_not_serve.insert(index);
+            self.outgoing.push_back(vec![Message::Cancel(Cancel {
+                request: block_request_id(index),
+            })]);
+        }
+        if !timed_out.is_empty() {
+            inner.send_event(events::BlockRequestReleased {});
+            cx.waker().wake_by_ref();
+        }
+
+        let Some(oldest) = self.blocks_requested_in_flight.values().min() else {
+            self.block_request_timeout = None;
+            return;
+        };
+        let deadline = *oldest + BLOCK_REQUEST_TIMEOUT;
+        let timer = self
+            .block_request_timeout
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        if timer.deadline() != deadline {
+            timer.as_mut().reset(deadline);
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            cx.waker().wake_by_ref();
+        }
     }
 
     /// Undo [`Self::next_block_to_request`]'s claim, once the block's `Data` arrived or its
@@ -620,7 +759,10 @@ impl ChannelState {
                 );
                 continue;
             }
-            if inner.has(index) || !inner.try_claim_block_request(index, &self.state.shared) {
+            if inner.has(index)
+                || self.blocks_this_peer_did_not_serve.contains(&index)
+                || !inner.try_claim_block_request(index, &self.state.shared)
+            {
                 continue;
             }
             return Some(index);
@@ -663,7 +805,9 @@ impl ChannelState {
                     candidate = peer_has;
                     continue;
                 }
-                if inner.try_claim_block_request(missing, shared) {
+                if !self.blocks_this_peer_did_not_serve.contains(&missing)
+                    && inner.try_claim_block_request(missing, shared)
+                {
                     return Some(missing);
                 }
                 candidate = missing + 1;
@@ -711,7 +855,7 @@ impl ChannelState {
         self.last_upgrade_requested = Some(request);
         shared.set_upgrade_inflight(true);
         self.outgoing.push_back(vec![Message::Request(Request {
-            id: 1,
+            id: UPGRADE_REQUEST_ID,
             fork: info.fork,
             hash: None,
             block: None,
@@ -772,7 +916,8 @@ impl ChannelState {
             // poll, and `PeerSync` is only ever of interest to `Hypercore::update`.
             events::Event::PeerSync(_)
             | events::Event::Upgrade(_)
-            | events::Event::DownloadRequested(_) => {}
+            | events::Event::DownloadRequested(_)
+            | events::Event::BlockRequestReleased(_) => {}
         }
     }
 }
