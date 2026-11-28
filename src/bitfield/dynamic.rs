@@ -209,6 +209,9 @@ impl DynamicBitfield {
                 i += 1;
                 j = 0; // We start at the beginning of each page
             }
+            // Every page up to the biggest one is full, and page `i` is past it, so it is
+            // missing and its first bit is unset.
+            return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64);
         }
         None
     }
@@ -333,6 +336,18 @@ mod tests {
         assert_eq!(bitfield.index_of(false, 32767), Some(32769));
         assert_eq!(bitfield.index_of(true, 32769), Some(10000000));
         assert_eq!(bitfield.last_index_of(true, 9999999), Some(32768));
+    }
+
+    #[test]
+    fn bitfield_dynamic_index_of_false_past_full_last_page() {
+        let mut bitfield = get_dynamic_bitfield();
+        let page_size = DYNAMIC_BITFIELD_PAGE_SIZE as u64;
+        bitfield.set_range(0, page_size, true);
+        assert_eq!(bitfield.index_of(false, 0), Some(page_size));
+        assert_eq!(bitfield.index_of(false, page_size - 1), Some(page_size));
+
+        bitfield.set_range(page_size, page_size, true);
+        assert_eq!(bitfield.index_of(false, 0), Some(2 * page_size));
     }
 
     #[test]
