@@ -67,7 +67,6 @@
 
 pub mod encoding;
 pub mod prelude;
-#[cfg(feature = "replication")]
 pub mod replication;
 
 mod bitfield;

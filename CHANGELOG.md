@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-* Replication over the Hypercore wire protocol, behind the (default) `replication` feature:
+* Replication over the Hypercore wire protocol, always compiled in:
   * `Hypercore::replicate` builds a `Replicator` driving a Noise-encrypted connection, and
     `Hypercore::replicator` builds an unconnected one to attach a connection to later.
   * `Replicator::with_connection` and `Replicator::with_connection_stream` attach a transport.
@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   core, which is what lets replication hold work in flight across calls.
 * `random-access-storage` bumped to `6.0.0-alpha`, `random-access-memory` and `random-access-disk`
   to `4.0.0-alpha`.
-* The `replication` feature now also pulls in `hypercore-protocol` and `hypercore_handshake`.
+* The `replication` feature was removed; replication is always included, and `async-broadcast`,
+  `range-set-blaze`, `hypercore-protocol` and `hypercore_handshake` are now required dependencies.
 * `src/core.rs` was split into `src/core/mod.rs` and `src/core/inner.rs`.
 
 ### Removed

@@ -1,4 +1,3 @@
-#[cfg(feature = "replication")]
 use std::sync::Weak;
 use std::{
     future::Future,
@@ -36,7 +35,6 @@ pub(crate) struct HypercoreInnerInner {
     pub(crate) bitfield: Bitfield,
     pub(crate) skip_flush_count: u8,
     pub(crate) header: Header,
-    #[cfg(feature = "replication")]
     pub(crate) events: crate::replication::events::Events,
     /// Held by a [`VerifyAndApplyProofFuture`] from checking that its verified changeset still
     /// applies until it is committed, so two proofs (say, the same upgrade from two peers)
@@ -209,7 +207,6 @@ impl HypercoreInnerInner {
             bitfield,
             header,
             skip_flush_count: 0,
-            #[cfg(feature = "replication")]
             events: crate::replication::events::Events::new(),
             apply_lock: Arc::new(futures::lock::Mutex::new(())),
         })
@@ -234,7 +231,6 @@ impl HypercoreInnerInner {
         self.bitfield.get(index)
     }
 
-    #[cfg(feature = "replication")]
     pub(crate) fn event_subscribe(
         &self,
     ) -> async_broadcast::Receiver<crate::replication::events::Event> {
@@ -285,7 +281,6 @@ impl HypercoreInnerInner {
 }
 
 /// Shared slot for a background replicator, driven whenever `Hypercore::get` polls.
-#[cfg(feature = "replication")]
 pub(crate) type BackgroundFuture = Arc<
     Mutex<Option<Pin<Box<dyn std::future::Future<Output = Result<(), HypercoreError>> + Send>>>>,
 >;
@@ -294,24 +289,20 @@ pub(crate) type BackgroundFuture = Arc<
 ///
 /// Each entry is owned by the `ChannelState` that writes it, so a `Weak` that no longer
 /// upgrades means that channel is gone. Dead entries are pruned whenever the list is read.
-#[cfg(feature = "replication")]
 pub(crate) type PeerRegistry = Arc<Mutex<Vec<Weak<crate::replication::PeerSyncState>>>>;
 
 /// The ranges being downloaded, one per live [`crate::replication::Download`]. A `Weak` that no
 /// longer upgrades means its download was dropped. Dead entries are pruned whenever it is read.
-#[cfg(feature = "replication")]
 pub(crate) type DownloadRangeRegistry =
     Arc<Mutex<Vec<Weak<crate::replication::download::DownloadRange>>>>;
 
 /// Block requests on the wire, across every peer, keyed by block index, so each block is
 /// requested from one peer at a time. The value is the requesting peer. When that peer's
 /// channel goes away its `Weak` dies, and the block can be requested from another peer.
-#[cfg(feature = "replication")]
 pub(crate) type BlockRequestsInFlight =
     Arc<Mutex<std::collections::BTreeMap<u64, BlockRequestClaim>>>;
 
 /// Who has a block request on the wire, and since when. See [`BlockRequestsInFlight`].
-#[cfg(feature = "replication")]
 #[derive(Debug)]
 pub(crate) struct BlockRequestClaim {
     pub(crate) owner: Weak<crate::replication::PeerSyncState>,
@@ -320,7 +311,6 @@ pub(crate) struct BlockRequestClaim {
 
 /// Describe who holds the request for block `index`, for a log line about a block that is not
 /// arriving.
-#[cfg(feature = "replication")]
 pub(crate) fn describe_block_request_claim(
     block_requests_in_flight: &BlockRequestsInFlight,
     index: u64,
@@ -343,7 +333,6 @@ pub(crate) fn describe_block_request_claim(
 }
 
 /// What [`poll_attached_replicator`] found.
-#[cfg(feature = "replication")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttachedReplicatorState {
     /// Nothing attached: replication, if any, is driven elsewhere.
@@ -356,7 +345,6 @@ pub(crate) enum AttachedReplicatorState {
 
 /// Drive the replicator attached with [`crate::Hypercore::attach_replicator`], if any, for a
 /// future that is waiting on replication (`get`, `update`, `Download::done`).
-#[cfg(feature = "replication")]
 pub(crate) fn poll_attached_replicator(
     background: &BackgroundFuture,
     cx: &mut Context<'_>,
@@ -378,16 +366,12 @@ pub(crate) fn poll_attached_replicator(
 pub(crate) struct HypercoreInner {
     pub(crate) inner: Arc<Mutex<HypercoreInnerInner>>,
     /// Replicator driven in-band by any `Hypercore::get` that must wait for a block.
-    #[cfg(feature = "replication")]
     pub(crate) background: BackgroundFuture,
     /// Observers of every connected peer's sync state. Read by `Hypercore::update`.
-    #[cfg(feature = "replication")]
     pub(crate) peers: PeerRegistry,
     /// Ranges replicators should fetch. Written by `Hypercore::download`.
-    #[cfg(feature = "replication")]
     pub(crate) download_ranges: DownloadRangeRegistry,
     /// Block requests on the wire across all peers.
-    #[cfg(feature = "replication")]
     pub(crate) block_requests_in_flight: BlockRequestsInFlight,
 }
 
@@ -401,13 +385,9 @@ impl Clone for HypercoreInner {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            #[cfg(feature = "replication")]
             background: self.background.clone(),
-            #[cfg(feature = "replication")]
             peers: self.peers.clone(),
-            #[cfg(feature = "replication")]
             download_ranges: self.download_ranges.clone(),
-            #[cfg(feature = "replication")]
             block_requests_in_flight: self.block_requests_in_flight.clone(),
         }
     }
@@ -422,13 +402,9 @@ impl HypercoreInner {
             inner: Arc::new(Mutex::new(
                 HypercoreInnerInner::new(storage, options).await?,
             )),
-            #[cfg(feature = "replication")]
             background: Arc::new(Mutex::new(None)),
-            #[cfg(feature = "replication")]
             peers: Arc::new(Mutex::new(Vec::new())),
-            #[cfg(feature = "replication")]
             download_ranges: Arc::new(Mutex::new(Vec::new())),
-            #[cfg(feature = "replication")]
             block_requests_in_flight: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         })
     }
@@ -443,7 +419,6 @@ impl HypercoreInner {
         self.inner.lock().unwrap().has(index)
     }
 
-    #[cfg(feature = "replication")]
     pub(crate) fn event_subscribe(
         &self,
     ) -> async_broadcast::Receiver<crate::replication::events::Event> {
@@ -451,13 +426,11 @@ impl HypercoreInner {
     }
 
     /// Best-effort broadcast of a core event. See [`crate::replication::events::Events::send`].
-    #[cfg(feature = "replication")]
     pub(crate) fn send_event<T: Into<crate::replication::events::Event>>(&self, event: T) {
         let _ = self.inner.lock().unwrap().events.send(event);
     }
 
     /// Start observing `peer`'s sync state. The caller keeps the only strong reference.
-    #[cfg(feature = "replication")]
     pub(crate) fn register_peer(&self, peer: &Arc<crate::replication::PeerSyncState>) {
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|p| p.strong_count() > 0);
@@ -465,7 +438,6 @@ impl HypercoreInner {
     }
 
     /// The peers still replicating this core, pruning any whose channel has gone away.
-    #[cfg(feature = "replication")]
     pub(crate) fn peers(&self) -> Vec<Arc<crate::replication::PeerSyncState>> {
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|p| p.strong_count() > 0);
@@ -474,7 +446,6 @@ impl HypercoreInner {
 
     /// Start downloading `range`, for as long as the caller holds it, and wake replicators
     /// so they start requesting its blocks.
-    #[cfg(feature = "replication")]
     pub(crate) fn register_download_range(
         &self,
         range: &Arc<crate::replication::download::DownloadRange>,
@@ -488,7 +459,6 @@ impl HypercoreInner {
     }
 
     /// The ranges still being downloaded, oldest first, pruning dropped ones.
-    #[cfg(feature = "replication")]
     pub(crate) fn download_ranges(&self) -> Vec<Arc<crate::replication::download::DownloadRange>> {
         let mut ranges = self.download_ranges.lock().unwrap();
         ranges.retain(|r| r.strong_count() > 0);
@@ -496,7 +466,6 @@ impl HypercoreInner {
     }
 
     /// The runs of blocks stored locally, as `(start, length)`, within the verified length.
-    #[cfg(feature = "replication")]
     pub(crate) fn local_block_runs(&self) -> Vec<(u64, u64)> {
         let inner = self.inner.lock().unwrap();
         let length = inner.tree.length;
@@ -521,7 +490,6 @@ impl HypercoreInner {
     }
 
     /// The first block at or after `index` that is not stored locally.
-    #[cfg(feature = "replication")]
     pub(crate) fn first_missing_block_at_or_after(&self, index: u64) -> u64 {
         self.inner
             .lock()
@@ -533,7 +501,6 @@ impl HypercoreInner {
 
     /// Claim `index` for a request to `peer`. Returns `false` if another live peer already
     /// has it on the wire.
-    #[cfg(feature = "replication")]
     pub(crate) fn try_claim_block_request(
         &self,
         index: u64,
@@ -559,7 +526,6 @@ impl HypercoreInner {
 
     /// Release `peer`'s claim on `index`, once it answered or the request was not sent. A
     /// claim held by another peer is left alone.
-    #[cfg(feature = "replication")]
     pub(crate) fn release_block_request(
         &self,
         index: u64,
@@ -652,13 +618,9 @@ impl HypercoreInner {
             byte_range_fut: None,
             byte_range: None,
             block_read_fut: None,
-            #[cfg(feature = "replication")]
             background: self.background.clone(),
-            #[cfg(feature = "replication")]
             waiting: None,
-            #[cfg(feature = "replication")]
             timeout_sleep: None,
-            #[cfg(feature = "replication")]
             block_requests_in_flight: self.block_requests_in_flight.clone(),
         }
     }
@@ -740,14 +702,10 @@ impl Future for CreateProofFuture {
                                 byte_range_fut: None,
                                 byte_range: None,
                                 block_read_fut: None,
-                                #[cfg(feature = "replication")]
                                 background: Arc::new(Mutex::new(None)),
-                                #[cfg(feature = "replication")]
                                 waiting: None,
-                                #[cfg(feature = "replication")]
                                 timeout_sleep: None,
                                 // Never waits, so never times out.
-                                #[cfg(feature = "replication")]
                                 block_requests_in_flight: Default::default(),
                             });
                             continue;
@@ -774,8 +732,6 @@ impl Future for CreateProofFuture {
 pub(crate) struct GetFuture {
     inner: Arc<Mutex<HypercoreInnerInner>>,
     index: u64,
-    // Without replication a get never waits, so the options have nothing to configure.
-    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
     options: GetOptions,
     // Phase 1: resolve byte range
     byte_range_fut: Option<ByteRangeFuture>,
@@ -783,15 +739,11 @@ pub(crate) struct GetFuture {
     byte_range: Option<NodeByteRange>,
     block_read_fut: Option<BoxFuture<Result<StoreInfo, HypercoreError>>>,
     // Replication: drive the background replicator while waiting for this block.
-    #[cfg(feature = "replication")]
     background: BackgroundFuture,
-    #[cfg(feature = "replication")]
     waiting: Option<async_broadcast::Receiver<crate::replication::events::Event>>,
     /// Started on the first miss, from [`GetOptions::timeout`].
-    #[cfg(feature = "replication")]
     timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// For saying who holds the block's request when the wait times out.
-    #[cfg(feature = "replication")]
     block_requests_in_flight: BlockRequestsInFlight,
 }
 
@@ -814,7 +766,6 @@ impl GetFuture {
     /// - `BlockRequestReleased`: a peer answered `NoData` or timed out, and the replicators
     ///   that skipped this block while that peer held its request have dropped it from their
     ///   queues. Re-emitted as for `DataUpgrade`.
-    #[cfg(feature = "replication")]
     fn poll_background_and_wait(
         &mut self,
         cx: &mut Context<'_>,
@@ -865,7 +816,6 @@ impl GetFuture {
     ///
     /// Takes the guard `poll` checked the bitfield under, so a block landing between that
     /// check and subscribing to events can't be missed.
-    #[cfg(feature = "replication")]
     fn poll_missing_block(
         &mut self,
         cx: &mut Context<'_>,
@@ -966,11 +916,6 @@ impl Future for GetFuture {
             let inner_arc = this.inner.clone();
             let inner = inner_arc.lock().unwrap();
             if !inner.bitfield.get(this.index) {
-                // Without replication nothing can wake a waiting get, so never wait.
-                #[cfg(not(feature = "replication"))]
-                return Poll::Ready(Ok(None));
-
-                #[cfg(feature = "replication")]
                 return this.poll_missing_block(cx, inner);
             }
             drop(inner);
@@ -1278,19 +1223,16 @@ impl VerifyAndApplyProofFuture {
         proof: &Proof,
         bitfield_update: &Option<BitfieldUpdate>,
     ) {
-        #[cfg(feature = "replication")]
-        {
-            let inner = inner.lock().unwrap();
-            if proof.upgrade.is_some() {
-                let _ = inner
-                    .events
-                    .send(crate::replication::events::DataUpgrade {});
-            }
-            if let Some(bu) = bitfield_update {
-                let _ = inner
-                    .events
-                    .send(crate::replication::events::Have::from(bu));
-            }
+        let inner = inner.lock().unwrap();
+        if proof.upgrade.is_some() {
+            let _ = inner
+                .events
+                .send(crate::replication::events::DataUpgrade {});
+        }
+        if let Some(bu) = bitfield_update {
+            let _ = inner
+                .events
+                .send(crate::replication::events::Have::from(bu));
         }
         let _ = (inner, proof, bitfield_update);
     }

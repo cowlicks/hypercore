@@ -1,5 +1,3 @@
-#![cfg(feature = "replication")]
-
 use hypercore::{
     GetOptions, Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage,
     replication::{Replicator, UpdateOptions},

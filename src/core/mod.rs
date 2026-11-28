@@ -67,9 +67,6 @@ pub struct GetOptions {
     /// When `false`, a missing block resolves `Ok(None)` at once and nothing is requested from
     /// peers.
     ///
-    /// Without the `replication` feature nothing could deliver a missing block, so a get never
-    /// waits and this is ignored.
-    ///
     /// Defaults to `true`.
     pub wait: bool,
     /// Give up waiting after this long and return [`HypercoreError::Timeout`].
@@ -212,23 +209,19 @@ impl Hypercore {
             self.inner.flush_bitfield_and_tree_and_oplog(false).await?;
         }
 
-        #[cfg(feature = "replication")]
-        {
-            use tracing::trace;
+        use tracing::trace;
 
-            trace!(bitfield_update = ?bitfield_update, "Hppercore.append_batch emit DataUpgrade & Have");
-            let _ = ininner!(self)
-                .events
-                .send(crate::replication::events::DataUpgrade {});
-            let _ = ininner!(self)
-                .events
-                .send(crate::replication::events::Have::from(&bitfield_update));
-        }
+        trace!(bitfield_update = ?bitfield_update, "Hppercore.append_batch emit DataUpgrade & Have");
+        let _ = ininner!(self)
+            .events
+            .send(crate::replication::events::DataUpgrade {});
+        let _ = ininner!(self)
+            .events
+            .send(crate::replication::events::Have::from(&bitfield_update));
 
         Ok(self.inner.append_outcome())
     }
 
-    #[cfg(feature = "replication")]
     /// Subscribe to core events relevant to replication
     pub fn event_subscribe(&self) -> async_broadcast::Receiver<crate::replication::events::Event> {
         self.inner.event_subscribe()
@@ -254,9 +247,8 @@ impl Hypercore {
     /// Read the block at `index` (Javascript's `core.get(index, opts)`).
     ///
     /// Resolves `Ok(Some(block))` once the block is stored locally. `Ok(None)` only happens
-    /// with [`GetOptions::wait`] `= false` (or without the `replication` feature), for a block
-    /// that is not stored locally. [`HypercoreError::Timeout`] means [`GetOptions::timeout`]
-    /// elapsed first.
+    /// with [`GetOptions::wait`] `= false`, for a block that is not stored locally.
+    /// [`HypercoreError::Timeout`] means [`GetOptions::timeout`] elapsed first.
     ///
     /// Replication must be driven by someone for a waiting get to finish: a spawned
     /// [`Replicator`](crate::replication::Replicator) or channel future, or one attached with
@@ -468,21 +460,18 @@ impl Hypercore {
             self.inner.flush_bitfield_and_tree_and_oplog(false).await?;
         }
 
-        #[cfg(feature = "replication")]
-        {
-            if proof.upgrade.is_some() {
-                // Notify replicator if we receieved an upgrade
-                let _ = ininner!(self)
-                    .events
-                    .send(crate::replication::events::DataUpgrade {});
-            }
+        if proof.upgrade.is_some() {
+            // Notify replicator if we receieved an upgrade
+            let _ = ininner!(self)
+                .events
+                .send(crate::replication::events::DataUpgrade {});
+        }
 
-            // Notify replicator if we receieved a bitfield update
-            if let Some(ref bitfield) = bitfield_update {
-                let _ = ininner!(self)
-                    .events
-                    .send(crate::replication::events::Have::from(bitfield));
-            }
+        // Notify replicator if we receieved a bitfield update
+        if let Some(ref bitfield) = bitfield_update {
+            let _ = ininner!(self)
+                .events
+                .send(crate::replication::events::Have::from(bitfield));
         }
         Ok(true)
     }

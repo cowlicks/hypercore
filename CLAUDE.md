@@ -76,7 +76,7 @@ The `Hypercore` struct is the main entry point, built using `HypercoreBuilder`. 
 
 ### Replication
 
-The `replication/` module (enabled with `replication` feature, on by default) handles:
+The `replication/` module (always compiled in) handles:
 
 - **Events** (`events.rs`): Broadcast events to peers using `async-broadcast`
 - **Peer**: Represents remote peers with protocol state
@@ -92,11 +92,10 @@ Replication works by creating proofs in a source hypercore and verifying/applyin
 
 ## Features
 
-Default features: `sparse`, `replication`, `cache`
+Default features: `sparse`, `cache`
 
 - `tokio` / `async-std`: Choose async runtime (mutually exclusive, at least one required)
 - `sparse`: Enables sparse file support for disk storage
-- `replication`: Enables replication support and event broadcasting
 - `cache`: Moka-based cache for merkle tree nodes
 - `js_interop_tests`: Enables Javascript interoperability tests (dev-only)
 

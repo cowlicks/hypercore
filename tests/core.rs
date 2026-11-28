@@ -97,8 +97,6 @@ async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
 
 /// Like Javascript, a plain `get` of a missing block waits even with no peer at all, so
 /// `GetOptions::timeout` is what bounds it.
-// Waiting needs the `replication` feature's events.
-#[cfg(feature = "replication")]
 #[tokio::test]
 async fn get_of_missing_block_waits_until_timeout() -> Result<()> {
     use hypercore::HypercoreError;
@@ -127,8 +125,6 @@ async fn get_of_missing_block_waits_until_timeout() -> Result<()> {
 }
 
 /// A writer's `get` past its length resolves once the writer appends that block.
-// Waiting needs the `replication` feature's events.
-#[cfg(feature = "replication")]
 #[tokio::test]
 async fn get_past_length_resolves_on_local_append() -> Result<()> {
     use std::time::Duration;

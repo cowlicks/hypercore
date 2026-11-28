@@ -66,7 +66,6 @@ pub enum HypercoreError {
         source: std::io::Error,
     },
 
-    #[cfg(feature = "replication")]
     #[error("hypercore_protocol Error")]
     Protocol(#[from] hypercore_protocol::Error),
 }
