@@ -14,6 +14,9 @@ Key characteristics:
 
 The original JavaScript implementation of hypercore is located in  `/home/blake/git/hyper/js/hypercore/.`.
 
+We target JS hypercore **v10.31.10** (the tag that checkout is on). Match its behavior, not
+newer releases; catching up to current JS is deferred until the hrss proof of concept works.
+
 ## Building and Testing
 
 ### Basic commands
