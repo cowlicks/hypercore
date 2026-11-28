@@ -566,7 +566,10 @@ async fn sequential_gets_of_many_blocks_do_not_stall() {
     let started = std::time::Instant::now();
     for (index, expected) in data.iter().enumerate() {
         let block = reader
-            .get_with_options(index as u64, GetOptions::with_timeout(Duration::from_secs(5)))
+            .get_with_options(
+                index as u64,
+                GetOptions::with_timeout(Duration::from_secs(5)),
+            )
             .await
             .unwrap_or_else(|e| panic!("block {index} after {:?}: {e}", started.elapsed()));
         assert_eq!(block.as_ref(), Some(expected), "block {index}");
@@ -779,4 +782,140 @@ async fn an_upgrade_request_that_arrives_while_a_block_proof_is_being_built_is_a
         reader.info().length == INITIAL_BLOCK_COUNT + APPEND_COUNT
     })
     .await;
+}
+
+/// A writer with `count` one-byte blocks (`[0]`, `[1]`, ...) and a blank reader of it.
+async fn make_writer_with_blocks_and_reader(count: u8) -> (Hypercore, Hypercore) {
+    let data: Vec<Vec<u8>> = (0..count).map(|i| vec![i]).collect();
+    let slices: Vec<&[u8]> = data.iter().map(|d| d.as_slice()).collect();
+    make_writer_reader(&slices).await
+}
+
+/// Which of blocks `0..length` `core` stores locally.
+fn local_blocks(core: &Hypercore, length: u64) -> Vec<u64> {
+    (0..length).filter(|&index| core.has(index)).collect()
+}
+
+/// `Download::done` with a deadline, so a broken download fails the test instead of hanging it.
+async fn download_done_within_5s(download: &hypercore::replication::Download) {
+    tokio::time::timeout(Duration::from_secs(5), download.done())
+        .await
+        .unwrap_or_else(|_| panic!("timed out downloading {:?}", download.range()))
+        .unwrap();
+}
+
+/// A bounded download fetches its blocks with no `get` at all, and `done` drives the replicator
+/// attached to the reader while it waits, as `get` does.
+#[tokio::test]
+async fn download_fetches_a_bounded_range_without_gets() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    reader.attach_replicator(reader.replicate(reader_stream));
+
+    let download = reader.download(2..7);
+    download_done_within_5s(&download).await;
+
+    for index in 2..7 {
+        assert!(reader.has(index), "block {index} was not downloaded");
+        assert_eq!(
+            reader
+                .get_with_options(index, GetOptions::without_waiting())
+                .await
+                .unwrap(),
+            Some(vec![index as u8])
+        );
+    }
+    writer_rep.abort();
+}
+
+/// A reader that read from the middle of the core first still gets the blocks before it.
+#[tokio::test]
+async fn download_fills_the_blocks_before_the_first_one_read() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    reader.attach_replicator(reader.replicate(reader_stream));
+
+    let block_5 = tokio::time::timeout(Duration::from_secs(5), reader.get(5))
+        .await
+        .expect("timed out getting block 5")
+        .unwrap();
+    assert_eq!(block_5, Some(vec![5]));
+
+    let download = reader.download(0..10);
+    download_done_within_5s(&download).await;
+    assert_eq!(local_blocks(&reader, 10), (0..10).collect::<Vec<_>>());
+    writer_rep.abort();
+}
+
+/// A download without an end keeps fetching blocks the writer appends later: what a seeder
+/// holds to keep a full copy of a feed.
+#[tokio::test]
+async fn download_without_an_end_follows_appends() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(3).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    let reader_rep = tokio::spawn(reader.replicate(reader_stream));
+
+    let _download_everything = reader.download(0..);
+    wait_for_length(&reader, 3).await;
+    for appended in 3u8..8 {
+        writer.append(&[appended]).await.unwrap();
+    }
+    wait_for_length(&reader, 8).await;
+
+    writer_rep.abort();
+    reader_rep.abort();
+}
+
+/// With two peers that both have every block, a download still completes. Each block is
+/// claimed by one peer at a time (see the claim unit test in `src/replication/mod.rs`).
+#[tokio::test(flavor = "multi_thread")]
+async fn download_from_two_peers() {
+    const BLOCKS: u8 = 100;
+    let (writer, reader) = make_writer_with_blocks_and_reader(BLOCKS).await;
+    let seeder = make_replica(&writer).await;
+
+    let (writer_to_seeder, seeder_to_writer) = connected_pair();
+    let writer_seeder_rep = tokio::spawn(writer.replicate(writer_to_seeder));
+    let seeder_writer_rep = tokio::spawn(seeder.replicate(seeder_to_writer));
+    let seeder_download = seeder.download(0..BLOCKS as u64);
+    tokio::time::timeout(Duration::from_secs(5), seeder_download.done())
+        .await
+        .expect("timed out seeding")
+        .unwrap();
+
+    let (writer_to_reader, reader_to_writer) = connected_pair();
+    let (seeder_to_reader, reader_to_seeder) = connected_pair();
+    let writer_reader_rep = tokio::spawn(writer.replicate(writer_to_reader));
+    let seeder_reader_rep = tokio::spawn(seeder.replicate(seeder_to_reader));
+    let reader_rep = tokio::spawn(
+        reader
+            .replicator()
+            .with_connection(reader_to_writer)
+            .with_connection(reader_to_seeder),
+    );
+
+    let download = reader.download(0..BLOCKS as u64);
+    download_done_within_5s(&download).await;
+    for index in 0..BLOCKS as u64 {
+        assert_eq!(
+            reader
+                .get_with_options(index, GetOptions::without_waiting())
+                .await
+                .unwrap(),
+            Some(vec![index as u8])
+        );
+    }
+
+    for rep in [
+        writer_seeder_rep,
+        seeder_writer_rep,
+        writer_reader_rep,
+        seeder_reader_rep,
+        reader_rep,
+    ] {
+        rep.abort();
+    }
 }

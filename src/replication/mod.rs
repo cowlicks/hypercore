@@ -1,4 +1,5 @@
 //! Hypercore to Hypercore replication
+pub(crate) mod download;
 pub mod events;
 mod update;
 
@@ -34,6 +35,7 @@ use crate::{
 };
 use hypercore_schema::{RequestBlock, RequestSeek, RequestUpgrade};
 
+pub use download::{Download, DownloadDoneFuture, DownloadRange};
 pub use events::Event;
 pub use update::{UpdateFuture, UpdateOptions};
 
@@ -114,6 +116,10 @@ pub trait CoreMethods: CoreInfo {
     ) -> impl Future<Output = Result<AppendOutcome, CoreMethodsError>> + Send;
 }
 
+/// How many block requests for download ranges may be on the wire to one peer at once.
+/// JS starts its window at 16 and grows it to 512 (`DEFAULT_MAX_INFLIGHT`); this one is fixed.
+const MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER: usize = 16;
+
 // ── Remote bitfield ────────────────────────────────────────────────────────────
 
 /// Which blocks a remote peer says it has. Stored as a set of ranges, because peers announce
@@ -127,6 +133,14 @@ impl RemoteBitfield {
 
     fn get(&self, index: u64) -> bool {
         self.0.contains(index)
+    }
+
+    /// The first block at or after `index` the peer has.
+    fn first_at_or_after(&self, index: u64) -> Option<u64> {
+        self.0
+            .ranges()
+            .find(|range| *range.end() >= index)
+            .map(|range| (*range.start()).max(index))
     }
 
     fn set_range(&mut self, start: u64, length: u64, value: bool) {
@@ -254,10 +268,10 @@ struct ChannelState {
     // can send the Request message.
     pending_request_indices: VecDeque<u64>,
     pending_missing_nodes: Option<(u64, MissingNodesFuture)>,
-    /// Blocks requested from this peer whose `Data` has not arrived yet. A block in here is not
-    /// requested again: duplicate requests bring duplicate replies, and each reply queues a
-    /// request for the next block, so duplicates used to multiply block after block. A block
-    /// this peer never answers is not retried on it; the waiting `get` times out instead.
+    /// Blocks claimed for a request to this peer (see [`HypercoreInner::try_claim_block_request`])
+    /// whose `Data` has not arrived yet, including ones still waiting on `missing_nodes`. It
+    /// caps download-range requests at [`MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER`]. A block this
+    /// peer never answers is not retried; a waiting `get` times out instead.
     blocks_requested_in_flight: BTreeSet<u64>,
 
     // (our fork, our length, their length) of the last upgrade Request we sent, so that
@@ -375,9 +389,11 @@ impl ChannelState {
             match Pin::new(fut).poll(cx) {
                 Poll::Ready(Ok(nodes)) => {
                     self.pending_missing_nodes = None;
-                    if self.state.remote_bitfield.get(index)
-                        && self.state.shared.remote_length() > index
+                    if !self.state.remote_bitfield.get(index)
+                        || self.state.shared.remote_length() <= index
                     {
+                        self.release_block_request(index, inner);
+                    } else {
                         let info = inner.info();
                         trace!(
                             index,
@@ -385,7 +401,6 @@ impl ChannelState {
                             peer_length = self.state.shared.remote_length(),
                             "send Request (block)"
                         );
-                        self.blocks_requested_in_flight.insert(index);
                         self.outgoing.push_back(vec![Message::Request(Request {
                             id: index + 1,
                             fork: info.fork,
@@ -398,7 +413,7 @@ impl ChannelState {
                         })]);
                         cx.waker().wake_by_ref();
                     }
-                    if let Some(next) = self.pop_requestable_index(inner) {
+                    if let Some(next) = self.next_block_to_request(inner) {
                         self.pending_missing_nodes =
                             Some((next, inner.missing_nodes_from_merkle_tree_index(next * 2)));
                         cx.waker().wake_by_ref();
@@ -407,7 +422,7 @@ impl ChannelState {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
             }
-        } else if let Some(index) = self.pop_requestable_index(inner) {
+        } else if let Some(index) = self.next_block_to_request(inner) {
             self.pending_missing_nodes =
                 Some((index, inner.missing_nodes_from_merkle_tree_index(index * 2)));
             cx.waker().wake_by_ref();
@@ -459,7 +474,7 @@ impl ChannelState {
             let info = inner.info();
             // Answered, whether or not it verifies: one that fails can be requested again.
             if let Some(block) = &data.block {
-                self.blocks_requested_in_flight.remove(&block.index);
+                self.release_block_request(block.index, inner);
             }
             self.pending_data_meta = Some(DataMeta {
                 has_upgrade: data.upgrade.is_some(),
@@ -473,9 +488,8 @@ impl ChannelState {
             match Pin::new(fut).poll(cx) {
                 Poll::Ready(Ok(_applied)) => {
                     self.pending_verify_apply = None;
-                    if !self.incoming_data.is_empty() {
-                        cx.waker().wake_by_ref();
-                    }
+                    // A request slot freed up, and the next Data may be queued.
+                    cx.waker().wake_by_ref();
                     if let Some(meta) = self.pending_data_meta.take() {
                         if meta.has_upgrade {
                             self.state.shared.set_upgrade_inflight(false);
@@ -604,15 +618,33 @@ impl ChannelState {
         inner.send_event(events::PeerSync {});
     }
 
-    /// The next queued block index we could verify once it arrives, dropping any past our
-    /// verified length. Verifying those needs tree nodes we only get with an upgrade, so
-    /// requesting them alone fails (JS bundles an upgrade into such a request instead). They
-    /// are not lost: once the upgrade lands, sequential download resumes from our old length,
-    /// and a waiting `Hypercore::get` re-emits its `Get` on every `DataUpgrade`.
+    /// The next block to request from this peer, claimed for it: first one a waiting `get`
+    /// asked for, then the next one a download range wants.
+    fn next_block_to_request(&mut self, inner: &HypercoreInner) -> Option<u64> {
+        let index = self
+            .pop_block_wanted_by_get(inner)
+            .or_else(|| self.next_block_in_download_ranges(inner))?;
+        self.blocks_requested_in_flight.insert(index);
+        Some(index)
+    }
+
+    /// Undo [`Self::next_block_to_request`]'s claim, once the block's `Data` arrived or its
+    /// request was not sent.
+    fn release_block_request(&mut self, index: u64, inner: &HypercoreInner) {
+        self.blocks_requested_in_flight.remove(&index);
+        inner.release_block_request(index, &self.state.shared);
+    }
+
+    /// The next block index a waiting `get` queued, claimed for this peer.
     ///
-    /// Also drops indices already stored locally, and ones already requested from this peer
-    /// and not yet answered (see `blocks_requested_in_flight`).
-    fn pop_requestable_index(&mut self, inner: &HypercoreInner) -> Option<u64> {
+    /// Drops indices past our verified length. Verifying those needs tree nodes we only get
+    /// with an upgrade, so requesting them alone fails (JS bundles an upgrade into such a
+    /// request instead). They are not lost: a waiting `Hypercore::get` re-emits its `Get` on
+    /// every `DataUpgrade`.
+    ///
+    /// Also drops indices already stored locally, and ones some peer already has a request on
+    /// the wire for: duplicate requests bring duplicate replies.
+    fn pop_block_wanted_by_get(&mut self, inner: &HypercoreInner) -> Option<u64> {
         let our_length = inner.info().length;
         while let Some(index) = self.pending_request_indices.pop_front() {
             if index >= our_length {
@@ -623,10 +655,54 @@ impl ChannelState {
                 );
                 continue;
             }
-            if inner.has(index) || self.blocks_requested_in_flight.contains(&index) {
+            if inner.has(index) || !inner.try_claim_block_request(index, &self.state.shared) {
                 continue;
             }
             return Some(index);
+        }
+        None
+    }
+
+    /// The first block of the oldest download range that has one this peer can serve: not
+    /// stored locally, inside both our verified length and the peer's length, held by the
+    /// peer, and not already on the wire to some peer. Claimed for this peer.
+    ///
+    /// Nothing once this peer has [`MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER`] requests
+    /// outstanding. Blocks past our verified length wait for the upgrade, as in
+    /// [`Self::pop_block_wanted_by_get`].
+    fn next_block_in_download_ranges(&self, inner: &HypercoreInner) -> Option<u64> {
+        if self.blocks_requested_in_flight.len() >= MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER {
+            return None;
+        }
+        let info = inner.info();
+        let shared = &self.state.shared;
+        if !shared.remote_synced() || shared.remote_fork() != info.fork {
+            return None;
+        }
+        let verifiable_end = info.length.min(shared.remote_length());
+        for range in inner.download_ranges() {
+            let end = range
+                .end_exclusive
+                .map_or(verifiable_end, |end| end.min(verifiable_end));
+            let mut candidate = range.start;
+            while candidate < end {
+                let missing = inner.first_missing_block_at_or_after(candidate);
+                if missing >= end {
+                    break;
+                }
+                let Some(peer_has) = self.state.remote_bitfield.first_at_or_after(missing) else {
+                    break;
+                };
+                if peer_has != missing {
+                    // We may have `peer_has` already, so look again from there.
+                    candidate = peer_has;
+                    continue;
+                }
+                if inner.try_claim_block_request(missing, shared) {
+                    return Some(missing);
+                }
+                candidate = missing + 1;
+            }
         }
         None
     }
@@ -727,8 +803,11 @@ impl ChannelState {
                     })]);
             }
             // Pure wake-ups. `Upgrade` is handled by the `maybe_request_upgrade` re-check that
-            // runs every poll, and `PeerSync` is only ever of interest to `Hypercore::update`.
-            events::Event::PeerSync(_) | events::Event::Upgrade(_) => {}
+            // runs every poll, `DownloadRequested` by the download-range scan that runs every
+            // poll, and `PeerSync` is only ever of interest to `Hypercore::update`.
+            events::Event::PeerSync(_)
+            | events::Event::Upgrade(_)
+            | events::Event::DownloadRequested(_) => {}
         }
     }
 }
@@ -1018,7 +1097,47 @@ impl Hypercore {
 
 #[cfg(test)]
 mod tests {
-    use super::RemoteBitfield;
+    use std::sync::Arc;
+
+    use super::{PeerSyncState, RemoteBitfield};
+
+    #[test]
+    fn remote_bitfield_first_at_or_after() {
+        let mut remote_bitfield = RemoteBitfield::new();
+        assert_eq!(remote_bitfield.first_at_or_after(0), None);
+        remote_bitfield.set_range(3, 2, true);
+        remote_bitfield.set_range(10, 1, true);
+        assert_eq!(remote_bitfield.first_at_or_after(0), Some(3));
+        assert_eq!(remote_bitfield.first_at_or_after(4), Some(4));
+        assert_eq!(remote_bitfield.first_at_or_after(5), Some(10));
+        assert_eq!(remote_bitfield.first_at_or_after(11), None);
+    }
+
+    /// Each block is on the wire to one live peer at a time, and a peer that goes away gives
+    /// up its claims.
+    #[tokio::test]
+    async fn block_requests_are_claimed_by_one_live_peer() {
+        let core = crate::core::tests::create_hypercore_with_data(0)
+            .await
+            .unwrap();
+        let inner = &core.inner;
+        let peer_a = Arc::new(PeerSyncState::default());
+        let peer_b = Arc::new(PeerSyncState::default());
+
+        assert!(inner.try_claim_block_request(7, &peer_a));
+        assert!(!inner.try_claim_block_request(7, &peer_a));
+        assert!(!inner.try_claim_block_request(7, &peer_b));
+
+        // Only the owner's release counts.
+        inner.release_block_request(7, &peer_b);
+        assert!(!inner.try_claim_block_request(7, &peer_b));
+        inner.release_block_request(7, &peer_a);
+        assert!(inner.try_claim_block_request(7, &peer_b));
+
+        // peer_b's channel goes away without answering.
+        drop(peer_b);
+        assert!(inner.try_claim_block_request(7, &peer_a));
+    }
 
     #[test]
     fn remote_bitfield_set_range() {

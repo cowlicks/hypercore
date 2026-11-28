@@ -14,7 +14,9 @@ use futures::Stream as _;
 
 use crate::{
     Hypercore, HypercoreError, Info,
-    core::inner::{BackgroundFuture, HypercoreInner},
+    core::inner::{
+        AttachedReplicatorState, BackgroundFuture, HypercoreInner, poll_attached_replicator,
+    },
     replication::{PeerSyncState, events},
 };
 
@@ -91,27 +93,6 @@ impl UpdateFuture {
             events: None,
             background,
             sleep: None,
-        }
-    }
-
-    /// Drive an attached replicator, so that `update` works under
-    /// [`Hypercore::attach_replicator`] as well as under an externally driven one.
-    ///
-    /// `Ok(None)` means no replicator is attached — replication, if any, is driven elsewhere
-    /// and we can conclude nothing from that. `Ok(Some(true))` means one was attached and has
-    /// now run to completion, so no further peer will ever appear through it.
-    fn poll_background(&self, cx: &mut Context<'_>) -> Result<Option<bool>, HypercoreError> {
-        let mut background = self.background.lock().unwrap();
-        let Some(fut) = background.as_mut() else {
-            return Ok(None);
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => {
-                *background = None;
-                Ok(Some(true))
-            }
-            Poll::Ready(Err(e)) => Err(e),
-            Poll::Pending => Ok(Some(false)),
         }
     }
 
@@ -196,7 +177,9 @@ impl Future for UpdateFuture {
                 .map(|timeout| Box::pin(tokio::time::sleep(timeout)));
         }
 
-        let background = match this.poll_background(cx) {
+        // Drive an attached replicator, so that `update` works under
+        // `Hypercore::attach_replicator` as well as under an externally driven one.
+        let background = match poll_attached_replicator(&this.background, cx) {
             Ok(background) => background,
             Err(e) => return Poll::Ready(Err(e)),
         };
@@ -222,7 +205,7 @@ impl Future for UpdateFuture {
 
         // An attached replicator that ran to completion means every connection it owned has
         // closed, so no peer is ever going to show up through it.
-        if background == Some(true) && peers.is_empty() {
+        if background == AttachedReplicatorState::Finished && peers.is_empty() {
             return Poll::Ready(Ok(false));
         }
 

@@ -291,6 +291,52 @@ pub(crate) type BackgroundFuture = Arc<
 #[cfg(feature = "replication")]
 pub(crate) type PeerRegistry = Arc<Mutex<Vec<Weak<crate::replication::PeerSyncState>>>>;
 
+/// The ranges being downloaded, one per live [`crate::replication::Download`]. A `Weak` that no
+/// longer upgrades means its download was dropped. Dead entries are pruned whenever it is read.
+#[cfg(feature = "replication")]
+pub(crate) type DownloadRangeRegistry =
+    Arc<Mutex<Vec<Weak<crate::replication::download::DownloadRange>>>>;
+
+/// Block requests on the wire, across every peer, keyed by block index, so each block is
+/// requested from one peer at a time. The value is the requesting peer. When that peer's
+/// channel goes away its `Weak` dies, and the block can be requested from another peer.
+#[cfg(feature = "replication")]
+pub(crate) type BlockRequestsInFlight =
+    Arc<Mutex<std::collections::BTreeMap<u64, Weak<crate::replication::PeerSyncState>>>>;
+
+/// What [`poll_attached_replicator`] found.
+#[cfg(feature = "replication")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachedReplicatorState {
+    /// Nothing attached: replication, if any, is driven elsewhere.
+    NoneAttached,
+    /// Attached and still running.
+    Running,
+    /// Attached and has now run to completion: all its connections closed. It is removed.
+    Finished,
+}
+
+/// Drive the replicator attached with [`crate::Hypercore::attach_replicator`], if any, for a
+/// future that is waiting on replication (`get`, `update`, `Download::done`).
+#[cfg(feature = "replication")]
+pub(crate) fn poll_attached_replicator(
+    background: &BackgroundFuture,
+    cx: &mut Context<'_>,
+) -> Result<AttachedReplicatorState, HypercoreError> {
+    let mut background = background.lock().unwrap();
+    let Some(fut) = background.as_mut() else {
+        return Ok(AttachedReplicatorState::NoneAttached);
+    };
+    match fut.as_mut().poll(cx) {
+        Poll::Ready(Ok(())) => {
+            *background = None;
+            Ok(AttachedReplicatorState::Finished)
+        }
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(AttachedReplicatorState::Running),
+    }
+}
+
 pub(crate) struct HypercoreInner {
     pub(crate) inner: Arc<Mutex<HypercoreInnerInner>>,
     /// Replicator driven in-band by any `Hypercore::get` that must wait for a block.
@@ -299,6 +345,12 @@ pub(crate) struct HypercoreInner {
     /// Observers of every connected peer's sync state. Read by `Hypercore::update`.
     #[cfg(feature = "replication")]
     pub(crate) peers: PeerRegistry,
+    /// Ranges replicators should fetch. Written by `Hypercore::download`.
+    #[cfg(feature = "replication")]
+    pub(crate) download_ranges: DownloadRangeRegistry,
+    /// Block requests on the wire across all peers.
+    #[cfg(feature = "replication")]
+    pub(crate) block_requests_in_flight: BlockRequestsInFlight,
 }
 
 impl std::fmt::Debug for HypercoreInner {
@@ -315,6 +367,10 @@ impl Clone for HypercoreInner {
             background: self.background.clone(),
             #[cfg(feature = "replication")]
             peers: self.peers.clone(),
+            #[cfg(feature = "replication")]
+            download_ranges: self.download_ranges.clone(),
+            #[cfg(feature = "replication")]
+            block_requests_in_flight: self.block_requests_in_flight.clone(),
         }
     }
 }
@@ -332,6 +388,10 @@ impl HypercoreInner {
             background: Arc::new(Mutex::new(None)),
             #[cfg(feature = "replication")]
             peers: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(feature = "replication")]
+            download_ranges: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(feature = "replication")]
+            block_requests_in_flight: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         })
     }
     pub(crate) fn info(&self) -> Info {
@@ -372,6 +432,76 @@ impl HypercoreInner {
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|p| p.strong_count() > 0);
         peers.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Start downloading `range`, for as long as the caller holds it, and wake replicators
+    /// so they start requesting its blocks.
+    #[cfg(feature = "replication")]
+    pub(crate) fn register_download_range(
+        &self,
+        range: &Arc<crate::replication::download::DownloadRange>,
+    ) {
+        {
+            let mut ranges = self.download_ranges.lock().unwrap();
+            ranges.retain(|r| r.strong_count() > 0);
+            ranges.push(Arc::downgrade(range));
+        }
+        self.send_event(crate::replication::events::DownloadRequested {});
+    }
+
+    /// The ranges still being downloaded, oldest first, pruning dropped ones.
+    #[cfg(feature = "replication")]
+    pub(crate) fn download_ranges(&self) -> Vec<Arc<crate::replication::download::DownloadRange>> {
+        let mut ranges = self.download_ranges.lock().unwrap();
+        ranges.retain(|r| r.strong_count() > 0);
+        ranges.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// The first block at or after `index` that is not stored locally.
+    #[cfg(feature = "replication")]
+    pub(crate) fn first_missing_block_at_or_after(&self, index: u64) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .bitfield
+            .index_of(false, index)
+            .expect("a bitfield always has unset bits past its last page")
+    }
+
+    /// Claim `index` for a request to `peer`. Returns `false` if another live peer already
+    /// has it on the wire.
+    #[cfg(feature = "replication")]
+    pub(crate) fn try_claim_block_request(
+        &self,
+        index: u64,
+        peer: &Arc<crate::replication::PeerSyncState>,
+    ) -> bool {
+        let mut in_flight = self.block_requests_in_flight.lock().unwrap();
+        if in_flight
+            .get(&index)
+            .is_some_and(|owner| owner.strong_count() > 0)
+        {
+            return false;
+        }
+        in_flight.insert(index, Arc::downgrade(peer));
+        true
+    }
+
+    /// Release `peer`'s claim on `index`, once it answered or the request was not sent. A
+    /// claim held by another peer is left alone.
+    #[cfg(feature = "replication")]
+    pub(crate) fn release_block_request(
+        &self,
+        index: u64,
+        peer: &Arc<crate::replication::PeerSyncState>,
+    ) {
+        let mut in_flight = self.block_requests_in_flight.lock().unwrap();
+        if in_flight
+            .get(&index)
+            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(peer)))
+        {
+            in_flight.remove(&index);
+        }
     }
     pub(crate) fn append_outcome(&self) -> AppendOutcome {
         self.inner.lock().unwrap().append_outcome()
@@ -603,16 +733,10 @@ impl GetFuture {
         use crate::replication::events::Event;
         use futures::Stream as _;
 
-        {
-            let mut background = self.background.lock().unwrap();
-            if let Some(fut) = background.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    // Its connections closed. Keep waiting, like JS: another peer may appear.
-                    Poll::Ready(Ok(())) => *background = None,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => {}
-                }
-            }
+        // Its connections closing is no reason to stop. Keep waiting, like JS: another peer
+        // may appear.
+        if let Err(e) = poll_attached_replicator(&self.background, cx) {
+            return Poll::Ready(Err(e));
         }
 
         let rx = self
@@ -630,7 +754,9 @@ impl GetFuture {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                Poll::Ready(Some(Event::Get(_) | Event::Upgrade(_))) => {}
+                Poll::Ready(Some(
+                    Event::Get(_) | Event::Upgrade(_) | Event::DownloadRequested(_),
+                )) => {}
                 // The sender lives in the core we hold an `Arc` of, so this can't happen.
                 Poll::Ready(None) => {
                     return Poll::Ready(Err(HypercoreError::InvalidOperation {

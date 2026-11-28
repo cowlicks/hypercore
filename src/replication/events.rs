@@ -58,6 +58,11 @@ pub struct PeerSync {}
 #[derive(Debug, Clone)]
 pub struct Upgrade {}
 
+/// Emitted by [`crate::Hypercore::download`] to wake replicators so they start requesting the
+/// new range. Payload-free like [`PeerSync`]: replicators read the ranges from the core.
+#[derive(Debug, Clone)]
+pub struct DownloadRequested {}
+
 #[derive(Debug, Clone)]
 /// Core events relevant to replication
 pub enum Event {
@@ -71,6 +76,8 @@ pub enum Event {
     PeerSync(PeerSync),
     /// Emitted when a caller wants peers asked for an upgrade
     Upgrade(Upgrade),
+    /// Emitted when a download range is added
+    DownloadRequested(DownloadRequested),
 }
 
 /// Derive From<msg> for Enum where enum variant and msg have the same name
@@ -89,6 +96,7 @@ impl_from_for_enum_variant!(Event, DataUpgrade);
 impl_from_for_enum_variant!(Event, Have);
 impl_from_for_enum_variant!(Event, PeerSync);
 impl_from_for_enum_variant!(Event, Upgrade);
+impl_from_for_enum_variant!(Event, DownloadRequested);
 
 #[derive(Debug)]
 pub(crate) struct Events {
