@@ -896,6 +896,65 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Two peers send one reader the same upgrade at once, as a reader connected to a writer
+    /// and a seeder gets. One applies; the other no longer can and must resolve `Ok(false)`
+    /// without writing anything, as JS's `_verifyExclusive` does. It used to fail with "Tree
+    /// was modified during changeset" after writing its oplog entry and header, which ended
+    /// replication with that peer and left the core inconsistent. Disk storage, so the applies'
+    /// writes suspend and interleave the way they do in a live reader.
+    #[tokio::test]
+    async fn concurrent_upgrades_apply_once_and_the_other_is_not_an_error()
+    -> Result<(), HypercoreError> {
+        const LENGTH: u64 = 10;
+        let writer = create_hypercore_with_data(LENGTH).await?;
+        let reader_dir = tempfile::tempdir().unwrap();
+        let reader_key_pair = PartialKeypair {
+            public: writer.key_pair().public,
+            secret: None,
+        };
+        let open_reader = async |open_existing: bool| {
+            let builder = crate::HypercoreBuilder::new(
+                Storage::new_disk(&reader_dir.path().to_path_buf(), false).await?,
+            );
+            if open_existing {
+                builder.open(true).build().await
+            } else {
+                builder.key_pair(reader_key_pair.clone()).build().await
+            }
+        };
+        let reader = open_reader(false).await?;
+        let upgrade_to_writer_length = || {
+            writer.create_proof(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: LENGTH,
+                }),
+            )
+        };
+        let from_peer_a = upgrade_to_writer_length().await?.unwrap();
+        let from_peer_b = upgrade_to_writer_length().await?.unwrap();
+
+        let (applied_a, applied_b) = futures::join!(
+            reader.verify_and_apply_proof(from_peer_a),
+            reader.verify_and_apply_proof(from_peer_b),
+        );
+        let (applied_a, applied_b) = (applied_a?, applied_b?);
+        assert!(
+            applied_a != applied_b,
+            "exactly one upgrade applies: a {applied_a}, b {applied_b}"
+        );
+        assert_eq!(reader.info().length, LENGTH);
+
+        // What was written to disk agrees with what is in memory.
+        drop(reader);
+        let reopened = open_reader(true).await?;
+        assert_eq!(reopened.info().length, LENGTH);
+        Ok(())
+    }
+
     pub(crate) async fn create_hypercore_with_data(
         length: u64,
     ) -> Result<Hypercore, HypercoreError> {

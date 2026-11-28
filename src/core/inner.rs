@@ -38,6 +38,11 @@ pub(crate) struct HypercoreInnerInner {
     pub(crate) header: Header,
     #[cfg(feature = "replication")]
     pub(crate) events: crate::replication::events::Events,
+    /// Held by a [`VerifyAndApplyProofFuture`] from checking that its verified changeset still
+    /// applies until it is committed, so two proofs (say, the same upgrade from two peers)
+    /// can't both pass the check and then collide at commit after writing the oplog. JS's
+    /// `_verifyExclusive` holds `core._mutex` the same way.
+    pub(crate) apply_lock: Arc<futures::lock::Mutex<()>>,
 }
 
 impl HypercoreInnerInner {
@@ -206,6 +211,7 @@ impl HypercoreInnerInner {
             skip_flush_count: 0,
             #[cfg(feature = "replication")]
             events: crate::replication::events::Events::new(),
+            apply_lock: Arc::new(futures::lock::Mutex::new(())),
         })
     }
 
@@ -549,6 +555,8 @@ impl HypercoreInner {
             bitfield_update: None,
             pending_header: None,
             verify_fut: None,
+            apply_lock_fut: None,
+            _apply_guard: None,
             byte_offset_infos: Vec::new(),
             byte_offset_read_fut: None,
             flush_block_fut: None,
@@ -1134,6 +1142,10 @@ pub(crate) struct VerifyAndApplyProofFuture {
     pending_header: Option<Header>,
     // Phase 1: verify the proof
     verify_fut: Option<VerifyProofFuture>,
+    // Phase 1b: take `apply_lock`, then check the verified changeset still applies
+    apply_lock_fut: Option<futures::lock::OwnedMutexLockFuture<()>>,
+    /// Held until this future completes or is dropped.
+    _apply_guard: Option<futures::lock::OwnedMutexGuard<()>>,
     // Phase 2: read nodes for byte_offset_in_changeset (only if proof.block is Some)
     byte_offset_infos: Vec<StoreInfo>,
     byte_offset_read_fut: Option<BoxFuture<Result<Vec<StoreInfo>, HypercoreError>>>,
@@ -1315,20 +1327,22 @@ impl Future for VerifyAndApplyProofFuture {
                 }
             }
 
-            // Phase 1: verify the proof.
-            if let Some(fut) = this.verify_fut.as_mut() {
+            // Phase 1b: take the apply lock, then check the verified changeset still applies.
+            // Another proof may have been applied since this one was verified (the same
+            // upgrade from a second peer, typically). Then this one no longer applies, which is
+            // not an error: resolve `false` before writing anything, as JS does.
+            if let Some(fut) = this.apply_lock_fut.as_mut() {
                 match Pin::new(fut).poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(changeset)) => {
-                        this.verify_fut = None;
+                    Poll::Ready(guard) => {
+                        this.apply_lock_fut = None;
+                        this._apply_guard = Some(guard);
                         {
                             let inner = this.inner.lock().unwrap();
-                            if !inner.tree.commitable(&changeset) {
+                            if !inner.tree.commitable(this.changeset.as_ref().unwrap()) {
                                 return Poll::Ready(Ok(false));
                             }
                         }
-                        this.changeset = Some(changeset);
 
                         if let Some(block) = this.proof.block.as_ref() {
                             let changeset = this.changeset.as_ref().unwrap();
@@ -1381,6 +1395,21 @@ impl Future for VerifyAndApplyProofFuture {
                                 Ok(fut) => this.flush_oplog_fut = Some(fut),
                             }
                         }
+                        continue;
+                    }
+                }
+            }
+
+            // Phase 1: verify the proof.
+            if let Some(fut) = this.verify_fut.as_mut() {
+                match Pin::new(fut).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(changeset)) => {
+                        this.verify_fut = None;
+                        this.changeset = Some(changeset);
+                        let apply_lock = this.inner.lock().unwrap().apply_lock.clone();
+                        this.apply_lock_fut = Some(apply_lock.lock_owned());
                         continue;
                     }
                 }
