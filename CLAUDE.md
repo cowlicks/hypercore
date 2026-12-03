@@ -40,12 +40,17 @@ cargo test --no-default-features --features async-std
 ```
 
 ### JavaScript interoperability tests
-To verify compatibility with the original Javascript implementation:
+Live replication against JS hypercore (`tests/js_replication.rs`) runs in the plain `cargo test`
+on Unix. It uses the `rusty_nodejs_repl` crate to run a JS hypercore in Node.js and replicate
+with it over TCP, so Node.js and npm must be installed.
+
+The on-disk format checks (`tests/js_interop.rs`) are behind a feature, because their setup
+deletes and reinstalls `tests/js/node_modules` from the network on every run:
 ```bash
 cargo test --features js_interop_tests
 ```
-
-These tests use the `rusty_nodejs_repl` crate to run Javascript code side-by-side with Rust, verifying that both implementations produce identical on-disk results.
+They run npm scripts (`tests/js/interop.js`) and check that both implementations produce
+identical on-disk results.
 
 ### Running examples
 ```bash
@@ -113,7 +118,8 @@ All public APIs must have documentation (`missing_docs` warning).
 Tests are organized in:
 - `tests/core.rs`: Core functionality tests
 - `tests/model.rs`: Property-based tests using `proptest`
-- `tests/js_interop.rs`: Javascript interoperability verification
+- `tests/js_interop.rs`: Javascript interoperability verification (on-disk format)
+- `tests/js_replication.rs`: live replication against JS hypercore over TCP, many scenarios
 - `tests/common/`: Shared test utilities
 - `tests/js/`: Javascript test harness code
 
