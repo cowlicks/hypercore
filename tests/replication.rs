@@ -609,8 +609,7 @@ async fn replicate_until(
 }
 
 /// Runs `operation` to completion while polling both replicators, for an operation that
-/// needs replication to make progress, or that must not run while a replicator is paused
-/// partway through a disk read (that read holds its file's lock until it is polled again).
+/// needs replication to make progress.
 async fn while_replicating<T>(
     writer_replication: &mut Replicator,
     reader_replication: &mut Replicator,
@@ -772,13 +771,12 @@ async fn an_upgrade_request_that_arrives_while_a_block_proof_is_being_built_is_a
             reader.info().length == INITIAL_BLOCK_COUNT + appended - 1
         })
         .await;
-        while_replicating(
-            &mut writer_replication,
-            &mut reader_replication,
-            writer.append(b"appended"),
-        )
-        .await
-        .unwrap();
+        // Both replicators are idle here, and may be paused partway through reading a block
+        // from the writer's disk. The append must not wait on them.
+        tokio::time::timeout(Duration::from_secs(5), writer.append(b"appended"))
+            .await
+            .expect("the append waited on a paused replicator's disk read")
+            .unwrap();
     }
     replicate_until(&mut writer_replication, &mut reader_replication, || {
         reader.info().length == INITIAL_BLOCK_COUNT + APPEND_COUNT
@@ -1085,4 +1083,34 @@ async fn a_peer_with_a_gap_advertises_the_blocks_after_it() {
 
     seeder_rep.abort();
     reader_rep.abort();
+}
+
+/// When the other side of a connection goes away, the replicator for it ends and the peer
+/// leaves the count, rather than both waiting forever. Here the writer's end is dropped
+/// outright, as when its task is aborted.
+#[tokio::test]
+async fn a_replicator_ends_when_its_peer_goes_away() {
+    let (writer, reader) = make_writer_reader(&[b"hello"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
+    let reader_rep = tokio::spawn(reader.replicate(reader_stream));
+    // The two are talking once the reader has learned the writer's length, which replicators
+    // exchange on their own; no block is fetched without being asked for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while reader.info().length < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reader never synced"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(reader.peer_count(), 1);
+
+    writer_rep.abort();
+    tokio::time::timeout(Duration::from_secs(3), reader_rep)
+        .await
+        .expect("the reader's replicator never ended after its peer went away")
+        .expect("the replicator task should not panic")
+        .expect("a peer going away is not an error");
+    assert_eq!(reader.peer_count(), 0);
 }

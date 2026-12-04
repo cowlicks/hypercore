@@ -73,7 +73,7 @@ remove_dir_all = "0.7.0"
 tempfile = "3.1.0"
 tokio = { version = "1.27.0", default-features = false, features = ["macros", "rt", "rt-multi-thread", "io-util", "net", "time", "test-util"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-uint24le_framing = { version = "0.2.0" }
+uint24le_framing = { version = "0.2.1" }
 tokio-test = "0.4"
 rusty_nodejs_repl = "0.5"
 sha2 = "0.10"
@@ -97,3 +97,12 @@ harness = false
 [[bench]]
 name = "disk"
 harness = false
+
+# The local checkouts, for a replicator ending when its peer goes away: the cipher and the
+# protocol now end their streams when the connection closes. Drop once both are released.
+[patch.crates-io]
+hypercore_handshake = { path = "../handshake" }
+hypercore-protocol = { path = "../protocol" }
+# File operations queued in order and driven by whichever is polled, so a paused replicator's
+# disk read cannot block the core's other operations on that file. Drop once released.
+random-access-disk = { path = "../ram/disk" }

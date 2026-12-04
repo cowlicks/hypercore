@@ -526,11 +526,7 @@ async fn a_partial_rust_replica_serves_the_blocks_it_has_to_a_js_reader() -> Res
 
 /// When the JS peer goes away, the Rust side notices: its replicator for that connection ends
 /// and the peer leaves the core's peer count.
-///
-/// Fails today: the known bug in `../TODO.md`, "a `Replicator` never resolves when its peer
-/// goes away", found over an in-memory pipe and here over real TCP. Run it with `--ignored`.
 #[tokio::test]
-#[ignore = "known bug: a Replicator never resolves when its peer goes away (TODO.md)"]
 async fn a_rust_writer_notices_a_js_reader_going_away() -> Result<()> {
     let writer = rust_writer(&blocks(3, 32)).await?;
     let mut js = JsPeer::reader(&writer.key_pair().public).await?;

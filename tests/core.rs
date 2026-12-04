@@ -142,3 +142,35 @@ async fn get_past_length_resolves_on_local_append() -> Result<()> {
     assert_eq!(block.expect("timed out")?, Some(b"b".to_vec()));
     Ok(())
 }
+
+/// A read from disk that was polled once and then left alone, as a replicator paused partway
+/// through serving a block is, does not block the core's other operations on that file.
+#[tokio::test]
+async fn an_append_is_not_blocked_by_a_disk_read_polled_once_and_abandoned() -> Result<()> {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    let dir = Builder::new().prefix("paused_read").tempdir()?;
+    let core = HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
+        .build()
+        .await?;
+    core.append(b"first").await?;
+
+    let mut paused_get = std::pin::pin!(core.get(0));
+    let polled = paused_get
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        polled.is_pending(),
+        "precondition: the read is waiting on the disk"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), core.append(b"second"))
+        .await
+        .expect("the append waited forever behind the paused read")?;
+    assert_eq!(paused_get.await?, Some(b"first".to_vec()));
+    Ok(())
+}
