@@ -61,7 +61,7 @@ version = "6.0.0-alpha"
 version = "4.0.0-alpha"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.random-access-disk]
-version = "4.0.0-alpha"
+version = "4.1.0-alpha"
 default-features = false
 
 [dev-dependencies]
@@ -103,6 +103,3 @@ harness = false
 [patch.crates-io]
 hypercore_handshake = { path = "../handshake" }
 hypercore-protocol = { path = "../protocol" }
-# File operations queued in order and driven by whichever is polled, so a paused replicator's
-# disk read cannot block the core's other operations on that file. Drop once released.
-random-access-disk = { path = "../ram/disk" }

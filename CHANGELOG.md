@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `StorageTraits` now requires `Send + Sync`.
 * Internals were reworked to produce owned (`'static`) futures rather than futures borrowing the
   core, which is what lets replication hold work in flight across calls.
-* `random-access-storage` bumped to `6.0.0-alpha`, `random-access-memory` and `random-access-disk`
-  to `4.0.0-alpha`.
+* `random-access-storage` bumped to `6.0.0-alpha`, `random-access-memory` to `4.0.0-alpha`, and
+  `random-access-disk` to `4.1.0-alpha`.
 * The `replication` feature was removed; replication is always included, and `async-broadcast`,
   `range-set-blaze`, `hypercore-protocol` and `hypercore_handshake` are now required dependencies.
 * `src/core.rs` was split into `src/core/mod.rs` and `src/core/inner.rs`.
