@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     is served from peers.
 * `HypercoreError::Protocol`, wrapping `hypercore_protocol::Error`.
 * `From<RandomAccessError> for HypercoreError`.
+* `hypercore::hypercore_handshake` re-exports the handshake crate whose `CipherTrait` streams
+  `Hypercore::replicate` takes, so dependents name its types at the version hypercore was built
+  against instead of depending on it themselves.
 
 ### Changed
 
