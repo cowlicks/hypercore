@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   core, which is what lets replication hold work in flight across calls.
 * `random-access-storage` bumped to `6.0.0-alpha`, `random-access-memory` to `4.0.0-alpha`, and
   `random-access-disk` to `4.1.0-alpha`.
+* `hypercore_handshake` bumped to `0.7` and `hypercore-protocol` to `0.8`. Streams passed to
+  `Hypercore::replicate` must implement 0.7's `CipherTrait`.
 * The `replication` feature was removed; replication is always included, and `async-broadcast`,
   `range-set-blaze`, `hypercore-protocol` and `hypercore_handshake` are now required dependencies.
 * `src/core.rs` was split into `src/core/mod.rs` and `src/core/inner.rs`.

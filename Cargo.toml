@@ -44,10 +44,10 @@ range-set-blaze = "0.4.4"
 version = "0.2.0"
 
 [dependencies.hypercore-protocol]
-version = "0.7.2"
+version = "0.8.0"
 
 [dependencies.hypercore_handshake]
-version = "0.6.0"
+version = "0.7.0"
 
 [dependencies.tokio]
 version = "1"
@@ -97,9 +97,3 @@ harness = false
 [[bench]]
 name = "disk"
 harness = false
-
-# The local checkouts, for a replicator ending when its peer goes away: the cipher and the
-# protocol now end their streams when the connection closes. Drop once both are released.
-[patch.crates-io]
-hypercore_handshake = { path = "../handshake" }
-hypercore-protocol = { path = "../protocol" }
