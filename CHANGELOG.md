@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     is served from peers.
 * `HypercoreError::Protocol`, wrapping `hypercore_protocol::Error`.
 * `From<RandomAccessError> for HypercoreError`.
+* `Hypercore::update(UpdateOptions { wait, force, timeout })` fetches the newest state from
+  peers: `Ok(true)` when the verified length grew, `Ok(false)` when peers confirmed there is
+  nothing newer, `HypercoreError::Timeout` when nobody answered in time.
+* `Hypercore::get_with_options(index, GetOptions { wait, timeout })`, like JS
+  `core.get(index, opts)`. `GetOptions::without_waiting()` reads local data only.
+* `Hypercore::download(range)`, like JS `core.download({ start, end })`: replicators fetch the
+  range's blocks while the returned `Download` lives, and dropping it cancels.
+  `Download::done()` resolves once every block of a bounded range is local.
+* `HypercoreError::Timeout`.
 * `hypercore::hypercore_handshake` re-exports the handshake crate whose `CipherTrait` streams
   `Hypercore::replicate` takes, so dependents name its types at the version hypercore was built
   against instead of depending on it themselves.
@@ -29,6 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 * `Hypercore` is now `Clone`, sharing one underlying core between clones.
+* `Hypercore::get` waits for a missing block, as JS does, until it arrives or its timeout
+  (`HypercoreError::Timeout`); it no longer answers `Ok(None)` for a block it does not have yet.
+* Blocks are fetched only when asked for, by a waiting `get` or a `download` range, as in JS
+  v10.31.10. Reading a block used to quietly download everything after it, one round trip at
+  a time.
+* A peer that can't serve a requested block answers `NoData`, as JS does, and at sync a peer
+  advertises every run of blocks it holds, not only its contiguous prefix, so a reader holding
+  part of a feed can serve it.
 * `append`, `append_batch`, `get`, `create_proof`, `verify_and_apply_proof`, `missing_nodes` and
   `missing_nodes_from_merkle_tree_index` take `&self` rather than `&mut self`.
 * `key_pair` returns `PartialKeypair` by value instead of `&PartialKeypair`.
@@ -58,10 +75,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bitfield update from the tree-nodes flag bit instead of their own, so entries with tree nodes
   but no upgrade ran off the end. Present since v0.15.0. Stores were written correctly and open
   without migration.
-* `Hypercore::get` on a block not yet downloaded returned `Ok(None)` unless a replicator was
-  attached with `attach_replicator`, even while a channel from `attach_channel` (or a spawned
-  `replicate`) was replicating the core. It now waits for the block whenever any replication
-  is attached, and still returns `Ok(None)` straight away when none is.
 * A reader requested blocks past its own verified length when a peer advertised more than it
   had verified yet, and replication failed verifying the reply (`Could not read from store
   tree ... out of bounds`). Such blocks now wait for the upgrade that verifies them.
@@ -81,6 +94,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   readable from memory until their write completes.
 * A seek proof could point at the wrong block when some of the tree nodes it needed were in
   memory and others were still to be read from storage.
+* A block request that a peer never answered was never sent to anyone else, so a `get` or
+  download stalled on that block. A request answered with `NoData`, or unanswered after 20 s
+  (then cancelled), is now sent to another peer, and that peer is not asked for the block again.
+* Two peers sending a reader the same upgrade could fail the second at commit ("Tree was
+  modified during changeset") after it had already written to the oplog, header and bitfield,
+  ending that channel and leaving the core inconsistent. Applying a proof is now serialized
+  from the check to the commit, as in JS, and a proof that no longer applies resolves
+  `Ok(false)` before anything is written.
+* Block requests multiplied during sequential reads, roughly doubling from one block to the
+  next until a `get` timed out behind the duplicate replies.
+* A `Replicator` never ended when its peer went away, and the dead peer stayed counted. Fixed
+  together with `hypercore_handshake` 0.7 and `hypercore-protocol` 0.8. A connection framed
+  with `uint24le_framing` needs 0.2.1, whose stream ends at EOF.
+* A replicator paused partway through a disk read blocked every other operation on that file,
+  so an append on the same core waited forever. Fixed by `random-access-disk` 4.1.0-alpha.
 
 
 
