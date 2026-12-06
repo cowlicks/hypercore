@@ -1,8 +1,7 @@
 use anyhow::Result;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::io::prelude::*;
-use std::path::Path;
+use std::{io::prelude::*, path::Path};
 
 use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage};
 

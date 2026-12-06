@@ -1,7 +1,6 @@
 pub mod common;
 
-use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
+use proptest::{prelude::*, test_runner::FileFailurePersistence};
 use proptest_derive::Arbitrary;
 
 const MAX_FILE_SIZE: u64 = 50000;

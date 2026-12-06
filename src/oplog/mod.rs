@@ -5,9 +5,11 @@ use compact_encoding::{
 use futures::future::Either;
 use std::convert::{TryFrom, TryInto};
 
-use crate::common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction};
-use crate::tree::MerkleTreeChangeset;
-use crate::{HypercoreError, PartialKeypair};
+use crate::{
+    HypercoreError, PartialKeypair,
+    common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction},
+    tree::MerkleTreeChangeset,
+};
 
 use hypercore_schema::Node;
 
@@ -508,8 +510,7 @@ fn encode_with_leader<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::StoreInfoType;
-    use crate::crypto::generate_signing_key;
+    use crate::{common::StoreInfoType, crypto::generate_signing_key};
 
     fn entry_with_user_data(value: &str) -> Entry {
         Entry {

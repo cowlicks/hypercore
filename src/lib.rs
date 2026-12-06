@@ -81,16 +81,18 @@ mod tree;
 
 #[cfg(feature = "cache")]
 pub use crate::builder::CacheOptionsBuilder;
-pub use crate::builder::HypercoreBuilder;
-pub use crate::common::{HypercoreError, Store};
-pub use crate::core::{AppendOutcome, GetOptions, Hypercore, Info};
-pub use crate::crypto::{PartialKeypair, generate_signing_key, sign, verify};
-pub use crate::storage::{Storage, StorageTraits};
-/// The handshake crate whose [`CipherTrait`](hypercore_handshake::CipherTrait) streams
-/// [`Hypercore::replicate`] takes. Name its types through this re-export so they are always the
-/// version this crate was built against.
-pub use hypercore_handshake;
+pub use crate::{
+    builder::HypercoreBuilder,
+    common::{HypercoreError, Store},
+    core::{AppendOutcome, GetOptions, Hypercore, Info},
+    crypto::{PartialKeypair, generate_signing_key, sign, verify},
+    storage::{Storage, StorageTraits},
+};
 pub use ed25519_dalek::{
     KEYPAIR_LENGTH, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SecretKey, Signature, SigningKey,
     VerifyingKey,
 };
+/// The handshake crate whose [`CipherTrait`](hypercore_handshake::CipherTrait) streams
+/// [`Hypercore::replicate`] takes. Name its types through this re-export so they are always the
+/// version this crate was built against.
+pub use hypercore_handshake;

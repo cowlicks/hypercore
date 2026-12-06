@@ -6,20 +6,20 @@ use futures::future::Either;
 use intmap::IntMap;
 #[cfg(feature = "cache")]
 use moka::sync::Cache;
-use std::convert::TryFrom;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    convert::TryFrom,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use crate::Store;
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
-use crate::common::{HypercoreError, NodeByteRange, ValuelessProof};
-use crate::oplog::HeaderTree;
 use crate::{
-    VerifyingKey,
-    common::{StoreInfo, StoreInfoInstruction},
+    Store, VerifyingKey,
+    common::{HypercoreError, NodeByteRange, StoreInfo, StoreInfoInstruction, ValuelessProof},
+    oplog::HeaderTree,
 };
 use hypercore_schema::{
     DataBlock, DataHash, DataSeek, DataUpgrade, Hash, Node, Proof, RequestBlock, RequestSeek,
